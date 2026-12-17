@@ -572,7 +572,8 @@ def render(st, snap, args, paint, err=""):
             styled = paint(txt, "cyan", "b") if (args.highlight and hh.startswith(args.highlight)) else txt
             out.append("  %s  %s" % (hm(ts, off), styled))
         room -= len(take) + 1
-    out.append(paint("LATEST VOTES on the network (vote time; list refreshes with the %d s scan)" % args.tempo_every, "b"))
+    out.append(paint("LATEST VOTES on the network (time signed in the vote, +Nm = ahead of this clock; list refreshes with the %d s scan)"
+                     % args.tempo_every, "b"))
     if not st.recent:
         out.append(paint("  no votes in the last 24 h", "dim"))
     for t, hh, outc, w in st.recent[:max(1, room - 1)]:
@@ -580,7 +581,11 @@ def render(st, snap, args, paint, err=""):
         oc = paint("%-7s" % outc, *(("green",) if outc == "yes" else (("red",) if outc == "no" else ("dim",))))
         nm = st.names.get(hh, hh[:8])
         nm = paint(nm, "cyan", "b") if (args.highlight and hh.startswith(args.highlight)) else nm
-        out.append("  %s  %s %-2s %-10s  %s" % (hm(t, off), oc, "x%d" % w, kind, nm))
+        # A voter may sign a time ahead of ours (Dash Core accepts up to 1 h); mark it instead of showing it as plain.
+        ahead = int(t - now) // 60
+        tt = "%-12s" % (hm(t, off) + (" (+%dm)" % ahead if ahead >= 1 else ""))
+        tt = paint(tt, "yellow") if ahead >= 1 else tt
+        out.append("  %s  %s %-2s %-10s  %s" % (tt, oc, "x%d" % w, kind, nm))
     out = out[:max(1, H - 1)]
     out.append(paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
                      % (hms(now, off), zmq_status(st), args.interval, args.tempo_every,
