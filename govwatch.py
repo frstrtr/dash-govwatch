@@ -10,6 +10,7 @@ It never votes and never writes to the node. Python standard library only.
   python3 govwatch.py --once          print one frame and exit
   python3 govwatch.py --csv gov.csv   also append every refresh to a CSV file
   python3 govwatch.py --highlight fef74843   mark one proposal (hash prefix)
+  python3 govwatch.py --zmq off       polling only (default: use the node's ZMQ feeds when set up)
 
 Times are UTC; --utc-offset H adds a local clock next to it.
 
@@ -35,8 +36,11 @@ import os
 import shlex
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 
@@ -61,6 +65,9 @@ def parse_args():
     ap.add_argument("--no-color", action="store_true", help="plain text without colours")
     ap.add_argument("--color", action="store_true", help="colours even when the output is not a terminal")
     ap.add_argument("--frames", action="store_true", help="for a video feed: plain frames, each ended by a form feed")
+    ap.add_argument("--zmq", default="auto",
+                    help="auto (default): ask the node (getzmqnotifications) for its block and governance feeds; "
+                         "off: polling only; or tcp://HOST:PORT[,...] to subscribe there")
     return ap.parse_args()
 
 
@@ -78,6 +85,114 @@ class Rpc:
             return json.loads(s)
         except ValueError:
             return s
+
+
+ZMQ_TOPICS = ("hashblock", "rawblock", "hashgovernancevote", "rawgovernancevote",
+              "hashgovernanceobject", "rawgovernanceobject")
+
+
+class ZmqSub(threading.Thread):
+    """Minimal ZMQ SUB client (ZMTP 3.0, NULL security) on the standard library.
+
+    Dash Core publishes multipart messages [topic, body, sequence]; only the topic is used
+    here, as a cue to refresh now instead of waiting for the next poll. Reconnects forever.
+    """
+
+    def __init__(self, address, topics, on_topic):
+        super().__init__(daemon=True)
+        self.address, self.topics, self.on_topic = address, topics, on_topic
+        self.state = "connecting"
+
+    def run(self):
+        while True:
+            try:
+                self.session()
+            except (OSError, ValueError, struct.error):
+                pass
+            self.state = "retrying"
+            time.sleep(10)
+
+    def session(self):
+        hostport = self.address.split("://", 1)[-1]
+        host, port = hostport.rsplit(":", 1)
+        host = host.strip("[]")
+        if host in ("*", "0.0.0.0", ""):
+            host = "127.0.0.1"
+        sock = socket.create_connection((host, int(port)), timeout=15)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            # greeting: signature, version 3.0, mechanism NULL, as-server 0, filler
+            sock.sendall(b"\xff" + b"\x00" * 8 + b"\x7f" + b"\x03\x00" + b"NULL".ljust(20, b"\x00") + b"\x00" * 32)
+            peer = self.recv_exact(sock, 64)
+            if peer[0] != 0xFF or peer[9] != 0x7F or peer[10] < 3:
+                raise ValueError("not a ZMTP 3 peer")
+            self.send_frame(sock, b"\x05READY" + b"\x0bSocket-Type" + struct.pack(">I", 3) + b"SUB", command=True)
+            flags, body = self.recv_frame(sock)
+            if not flags & 0x04 or body[1:6] != b"READY":
+                raise ValueError("no READY from the publisher")
+            for t in self.topics:
+                self.send_frame(sock, b"\x01" + t.encode())
+            sock.settimeout(None)
+            self.state = "live"
+            parts = []
+            while True:
+                flags, body = self.recv_frame(sock)
+                if flags & 0x04:
+                    continue  # command frame (e.g. a heartbeat), not a message
+                parts.append(body)
+                if not flags & 0x01:
+                    self.on_topic(parts[0].decode("ascii", "replace"))
+                    parts = []
+        finally:
+            sock.close()
+
+    @staticmethod
+    def recv_exact(sock, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise OSError("connection closed")
+            buf += chunk
+        return buf
+
+    def recv_frame(self, sock):
+        flags = self.recv_exact(sock, 1)[0]
+        size = struct.unpack(">Q", self.recv_exact(sock, 8))[0] if flags & 0x02 else self.recv_exact(sock, 1)[0]
+        if size > 64 << 20:
+            raise ValueError("frame too large")
+        return flags, self.recv_exact(sock, size)
+
+    @staticmethod
+    def send_frame(sock, body, command=False):
+        flags = 0x04 if command else 0x00
+        if len(body) > 255:
+            sock.sendall(bytes([flags | 0x02]) + struct.pack(">Q", len(body)) + body)
+        else:
+            sock.sendall(bytes([flags, len(body)]) + body)
+
+
+def start_zmq(args, rpc, on_topic):
+    """Return the subscriber threads (empty when ZMQ is off or the node has no matching feed)."""
+    if args.zmq == "off" or args.once:
+        return []
+    feeds = {}  # address -> topics
+    if args.zmq == "auto":
+        try:
+            notes = rpc("getzmqnotifications") or []
+        except (RuntimeError, subprocess.TimeoutExpired):
+            notes = []
+        for n in notes if isinstance(notes, list) else []:
+            topic = str(n.get("type", ""))[3:]  # "pubhashblock" -> "hashblock"
+            if topic in ZMQ_TOPICS and n.get("address"):
+                feeds.setdefault(n["address"], []).append(topic)
+    else:
+        for a in args.zmq.split(","):
+            feeds[a.strip()] = list(ZMQ_TOPICS)
+    subs = [ZmqSub(a, t, on_topic) for a, t in feeds.items()]
+    for z in subs:
+        z.start()
+    return subs
 
 
 class Paint:
@@ -467,10 +582,21 @@ def render(st, snap, args, paint, err=""):
         nm = paint(nm, "cyan", "b") if (args.highlight and hh.startswith(args.highlight)) else nm
         out.append("  %s  %s %-2s %-10s  %s" % (hm(t, off), oc, "x%d" % w, kind, nm))
     out = out[:max(1, H - 1)]
-    out.append(paint("updated %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
-                     % (hms(now, off), args.interval, args.tempo_every,
+    out.append(paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
+                     % (hms(now, off), zmq_status(st), args.interval, args.tempo_every,
                         "" if getattr(args, "frames", False) else " · Ctrl-C quits"), "dim"))
     return out
+
+
+def zmq_status(st):
+    subs = getattr(st, "zmq", [])
+    if not subs:
+        return "polling"
+    topics = sorted({t.replace("hash", "").replace("raw", "").replace("governance", "")
+                     for z in subs if z.state == "live" for t in z.topics})
+    if not topics:
+        return "zmq %s, polling" % subs[0].state
+    return "zmq live: %s" % "+".join(topics)
 
 
 def write_csv(path, snap):
@@ -491,6 +617,14 @@ def main():
     paint = Paint((sys.stdout.isatty() or args.color) and not args.no_color)
     st = State()
     st.start = time.time()
+    wake = threading.Event()
+    cues = set()
+
+    def on_topic(topic):
+        cues.add("votes" if "governance" in topic else "block")
+        wake.set()
+
+    st.zmq = start_zmq(args, rpc, on_topic)
 
     def restore(*_):
         if tty:
@@ -501,8 +635,6 @@ def main():
     signal.signal(signal.SIGINT, restore)
     signal.signal(signal.SIGTERM, restore)
     if args.frames:  # a feed over ssh ends with its reader: stdin closes when the ssh client goes away
-        import threading
-
         def watch_stdin():
             while sys.stdin.buffer.read(4096):
                 pass
@@ -517,7 +649,10 @@ def main():
         err = ""
         try:
             snap = poll(rpc, st)
-            if time.time() - st.tempo_at >= args.tempo_every:
+            votes_cue = "votes" in cues
+            cues.clear()
+            since_scan = time.time() - st.tempo_at
+            if since_scan >= args.tempo_every or (votes_cue and since_scan >= 5):
                 scan_tempo(rpc, st, snap["rows"])
             if args.csv:
                 write_csv(args.csv, snap)
@@ -537,7 +672,14 @@ def main():
         sys.stdout.flush()
         if args.once:
             break
-        time.sleep(max(1.0, args.interval - (time.time() - t0)))
+        # wait for the next poll, or refresh early on a ZMQ cue (new block, vote or object)
+        deadline = t0 + args.interval
+        while time.time() < deadline:
+            if wake.wait(max(0.0, deadline - time.time())):
+                wake.clear()
+                time.sleep(1.5)  # let a burst of notifications arrive
+                time.sleep(max(0.0, t0 + 3 - time.time()))  # at most one refresh per 3 s
+                break
 
 
 if __name__ == "__main__":
