@@ -56,7 +56,7 @@ the script, so `pyzmq` is not needed.
 | Column | Meaning |
 |---|---|
 | `absY` | yes minus no, weighted (an evonode vote counts 4); this is what funds |
-| `run` | change of absY since the script started |
+| `run` | change of absY since the script started; the start time is shown as `run since` in the header |
 | `poll` | change of absY since the previous refresh |
 | `1h y/n`, `6h y/n` | weighted yes / no votes cast in the last 1 h / 6 h (scanned every 5 min) |
 | `status` | `FUND` above the threshold and fits the budget · `nobudget` above the threshold, budget used up · `short N` N more absY needed · `later` payment window starts after the next superblock · `ended` window ended before it · `IN-TRIG` / `not-in-T` named / not named in the leading superblock trigger |
