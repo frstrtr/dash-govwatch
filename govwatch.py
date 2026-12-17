@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""govwatch.py - live terminal view of Dash governance proposals and votes.
+
+Read-only. It only runs dash-cli queries: getblockcount, getblockhash,
+getblockheader, getgovernanceinfo, gobject count / list / getcurrentvotes.
+It never votes and never writes to the node. Python standard library only.
+
+  python3 govwatch.py                 live view, refresh every 30 s, Ctrl-C quits
+  python3 govwatch.py --interval 15   faster refresh
+  python3 govwatch.py --once          print one frame and exit
+  python3 govwatch.py --csv gov.csv   also append every refresh to a CSV file
+  python3 govwatch.py --highlight fef74843   mark one proposal (hash prefix)
+
+Times are UTC; --utc-offset H adds a local clock next to it.
+
+Columns
+  absY    yes minus no, weighted (an evonode vote counts 4); this is what funds
+  run     change of absY since the script started
+  poll    change of absY since the previous refresh
+  1h/6h   weighted yes/no votes cast in the last 1 h / 6 h (scanned every 5 min)
+  status  FUND       above the threshold and fits the budget
+          nobudget   above the threshold, budget already used up
+          short N    N more absY needed
+          later      payment window starts after the next superblock
+          ended      payment window ended before the next superblock
+          IN-TRIG    named in the leading superblock trigger
+          not-in-T   above the threshold but not in the leading trigger
+  bar     absY against the funding threshold (the ┃ mark)
+  48h     absY change over the last 48 h and its shape (per-row scale), rebuilt
+          from the times of the current votes
+"""
+import argparse
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections import deque
+
+SPARK = "▁▂▃▄▅▆▇█"
+TARGET_SPACING = 150  # Dash Core estimates the superblock time with the 150 s target spacing
+TREND_H = 48          # hours of history in the trend column
+TREND_N = 12          # points in the trend column
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description="Live view of Dash governance proposals and votes (read-only).")
+    ap.add_argument("--interval", type=int, default=30, help="seconds between refreshes (default 30)")
+    ap.add_argument("--tempo-every", type=int, default=300,
+                    help="seconds between vote-time scans for the 1h/6h columns (default 300)")
+    ap.add_argument("--highlight", default="", help="hash prefix of a proposal to highlight, e.g. fef74843")
+    ap.add_argument("--utc-offset", type=float, default=0.0,
+                    help="hours added to UTC for a local clock (default 0 = UTC only; keep 0 for screenshots and streams)")
+    ap.add_argument("--cli", default="dash-cli", help="dash-cli command, e.g. \"dash-cli -datadir=/data\"")
+    ap.add_argument("--rows", type=int, default=0, help="max proposal rows (default: fit the terminal)")
+    ap.add_argument("--csv", default="", help="append every refresh to this CSV file")
+    ap.add_argument("--once", action="store_true", help="print one frame and exit")
+    ap.add_argument("--no-color", action="store_true", help="plain text without colours")
+    ap.add_argument("--color", action="store_true", help="colours even when the output is not a terminal")
+    ap.add_argument("--frames", action="store_true", help="for a video feed: plain frames, each ended by a form feed")
+    return ap.parse_args()
+
+
+class Rpc:
+    def __init__(self, cmd):
+        self.cmd = shlex.split(cmd)
+
+    def __call__(self, *a):
+        args = [str(x) for x in a]
+        r = subprocess.run(self.cmd + args, capture_output=True, text=True, timeout=90)
+        if r.returncode != 0:
+            raise RuntimeError("%s: %s" % (" ".join(args), (r.stderr or r.stdout).strip()[:160]))
+        s = r.stdout.strip()
+        try:
+            return json.loads(s)
+        except ValueError:
+            return s
+
+
+class Paint:
+    CODES = {"b": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33",
+             "blue": "34", "magenta": "35", "cyan": "36"}
+
+    def __init__(self, on):
+        self.on = on
+
+    def __call__(self, text, *styles):
+        if not self.on or not styles or not text:
+            return text
+        return "\033[%sm%s\033[0m" % (";".join(self.CODES[s] for s in styles), text)
+
+
+class State:
+    def __init__(self):
+        self.first = {}       # hash -> absY at start
+        self.prev = None      # hash -> (yes, no, abstain, absY) at the previous refresh
+        self.hist = {}        # hash -> deque of absY per refresh
+        self.names = {}
+        self.events = deque(maxlen=300)
+        self.tempo = {}       # hash -> (y1, n1, y6, n6, last_vote_time)
+        self.tempo_tot = None
+        self.trend = {}       # hash -> absY rebuilt from vote times over the last TREND_H hours
+        self.recent = []      # (time, hash, outcome, weight) of the newest votes, newest first
+        self.tempo_at = 0.0
+        self.bt = TARGET_SPACING      # average block time over the last 48 blocks
+        self.bt_day = TARGET_SPACING  # average over the last 576 blocks (about a day)
+        self.bt_h = None
+        self.prev_trig = {}   # trigger hash -> absY
+        self.last = None
+
+
+def hm(ts, off):
+    return time.strftime("%H:%M", time.gmtime(ts + off * 3600))
+
+
+def hms(ts, off):
+    return time.strftime("%H:%M:%S", time.gmtime(ts + off * 3600))
+
+
+def dur(sec):
+    return "%.1f h" % (sec / 3600.0) if sec >= 3600 else "%d min" % max(0, sec // 60)
+
+
+def signed(n):
+    return "%+d" % n if n else "·"
+
+
+def yn(y, n):
+    return "%d/%d" % (y, n) if (y or n) else "·"
+
+
+def trunc(s, n):
+    return s if len(s) <= n else s[:max(0, n - 1)] + "…"
+
+
+def spark(vals, width, min_range=4):
+    vals = list(vals)[-width:]
+    if width <= 0 or len(vals) < 2:
+        return ""
+    lo, hi = min(vals), max(vals)
+    if hi - lo < min_range:  # a change of a vote or two is not a shape
+        return "─" * len(vals)
+    return "".join(SPARK[int((v - lo) * (len(SPARK) - 1) / (hi - lo))] for v in vals)
+
+
+def bar(v, thr, scale, w):
+    if w <= 0:
+        return ""
+    fill = int(round(v / scale * w)) if v > 0 else 0
+    fill = max(0, min(w, fill))
+    cells = ["█"] * fill + [" "] * (w - fill)
+    tpos = min(w - 1, int(round(thr / scale * w)))
+    if fill <= tpos:
+        cells[tpos] = "┃"
+    return "".join(cells)
+
+
+def num(n, d=0):
+    return ("{:,.%df}" % d).format(n)
+
+
+def poll(rpc, st):
+    now = time.time()
+    h = int(rpc("getblockcount"))
+    gi = rpc("getgovernanceinfo")
+    cnt = rpc("gobject", "count")
+    props = rpc("gobject", "list", "valid", "proposals") or {}
+    trigs = rpc("gobject", "list", "valid", "triggers") or {}
+    if st.bt_h != h:
+        t1 = rpc("getblockheader", rpc("getblockhash", h))["time"]
+        t0 = rpc("getblockheader", rpc("getblockhash", h - 48))["time"]
+        td = rpc("getblockheader", rpc("getblockhash", h - 576))["time"]
+        st.bt = max(30.0, (t1 - t0) / 48.0)
+        st.bt_day = max(30.0, (t1 - td) / 576.0)
+        st.bt_h = h
+
+    thr = int(gi["fundingthreshold"])
+    budget = float(gi["governancebudget"])
+    sb = int(gi["nextsuperblock"])
+    win = sb - int(gi["superblockmaturitywindow"])
+    sb_epoch = now + (sb - h) * TARGET_SPACING
+
+    rows = []
+    for hh, p in props.items():
+        try:
+            d = json.loads(p.get("DataString", "{}"))
+        except ValueError:
+            d = {}
+        rows.append(dict(hash=hh, name=str(d.get("name", hh[:12])),
+                         amount=float(d.get("payment_amount", 0) or 0),
+                         addr=str(d.get("payment_address", "")),
+                         start=int(d.get("start_epoch", 0) or 0), end=int(d.get("end_epoch", 0) or 0),
+                         abs=int(p.get("AbsoluteYesCount", 0)), yes=int(p.get("YesCount", 0)),
+                         no=int(p.get("NoCount", 0)), ab=int(p.get("AbstainCount", 0))))
+    rows.sort(key=lambda r: (-r["abs"], r["hash"]))
+
+    alloc = 0.0
+    for r in rows:
+        st.names[r["hash"]] = r["name"]
+        if r["start"] > sb_epoch:
+            r["status"] = "later"
+        elif r["end"] < sb_epoch:
+            r["status"] = "ended"
+        elif r["abs"] >= thr:
+            if alloc + r["amount"] <= budget + 1e-8:
+                alloc += r["amount"]
+                r["status"] = "FUND"
+            else:
+                r["status"] = "nobudget"
+        else:
+            r["status"] = "short %d" % (thr - r["abs"])
+
+    by_pay = {(r["addr"], round(r["amount"], 2)): r["hash"] for r in rows}
+    tlist = []
+    for th, t in trigs.items():
+        try:
+            d = json.loads(t.get("DataString", "{}"))
+        except ValueError:
+            d = {}
+        phs = [x for x in str(d.get("proposal_hashes", "")).split("|") if x]
+        addrs = [x for x in str(d.get("payment_addresses", "")).split("|") if x]
+        amts = []
+        for x in str(d.get("payment_amounts", "")).split("|"):
+            try:
+                amts.append(float(x))
+            except ValueError:
+                pass
+        if not phs:
+            phs = [by_pay.get((a, round(m, 2)), "?") for a, m in zip(addrs, amts)]
+        tlist.append(dict(hash=th, height=int(d.get("event_block_height", 0) or 0),
+                          abs=int(t.get("AbsoluteYesCount", 0)), yes=int(t.get("YesCount", 0)),
+                          no=int(t.get("NoCount", 0)), props=phs, total=sum(amts)))
+    tlist.sort(key=lambda t: (-t["abs"], t["hash"]))
+    if tlist:
+        lead = set(tlist[0]["props"])
+        for r in rows:
+            if r["hash"] in lead:
+                r["status"] = "IN-TRIG"
+            elif r["status"] in ("FUND", "nobudget"):
+                r["status"] = "not-in-T"
+
+    # vote-change events
+    cur = {r["hash"]: (r["yes"], r["no"], r["ab"], r["abs"]) for r in rows}
+    if st.prev is not None:
+        for r in rows:
+            p0 = st.prev.get(r["hash"])
+            if p0 is None:
+                st.events.append((now, "new proposal: %s (%s DASH)" % (r["name"], num(r["amount"], 2)), r["hash"]))
+                continue
+            parts = []
+            for dv, tag in ((r["yes"] - p0[0], "Y"), (r["no"] - p0[1], "N"), (r["ab"] - p0[2], "A")):
+                if dv:
+                    parts.append("%+d%s" % (dv, tag))
+            if parts:
+                st.events.append((now, "%s  %s  → absY %d" % (" ".join(parts), r["name"], r["abs"]), r["hash"]))
+        for hh in st.prev:
+            if hh not in cur:
+                st.events.append((now, "proposal gone: %s" % st.names.get(hh, hh[:8]), hh))
+    for t in tlist:
+        if t["hash"] not in st.prev_trig:
+            st.events.append((now, "TRIGGER %s for block %s: %d payments, absY %d"
+                              % (t["hash"][:8], num(t["height"]), len(t["props"]), t["abs"]), ""))
+        else:
+            dv = t["abs"] - st.prev_trig[t["hash"]]
+            if dv:
+                st.events.append((now, "trigger %s %+d → absY %d" % (t["hash"][:8], dv, t["abs"]), ""))
+    for r in rows:
+        st.first.setdefault(r["hash"], r["abs"])
+        st.hist.setdefault(r["hash"], deque(maxlen=120)).append(r["abs"])
+        r["drun"] = r["abs"] - st.first[r["hash"]]
+        r["dpoll"] = r["abs"] - st.prev[r["hash"]][3] if (st.prev and r["hash"] in st.prev) else 0
+    for t in tlist:
+        t["dpoll"] = t["abs"] - st.prev_trig.get(t["hash"], t["abs"])
+    st.prev = cur
+    st.prev_trig = {t["hash"]: t["abs"] for t in tlist}
+
+    snap = dict(now=now, h=h, thr=thr, budget=budget, alloc=alloc, sb=sb, win=win, rows=rows,
+                trigs=tlist, votes=int(cnt.get("votes", 0)) if isinstance(cnt, dict) else 0)
+    st.last = snap
+    return snap
+
+
+def scan_tempo(rpc, st, rows):
+    now = time.time()
+    ty1 = tn1 = ty6 = tn6 = c1 = c6 = 0
+    recent = []
+    for r in rows:
+        try:
+            votes = rpc("gobject", "getcurrentvotes", r["hash"]) or {}
+        except (RuntimeError, subprocess.TimeoutExpired):
+            continue
+        y1 = n1 = y6 = n6 = 0
+        last = 0
+        signed_votes = []
+        for v in votes.values():
+            f = str(v).split(":")
+            if len(f) < 5 or f[3] != "funding":
+                continue
+            try:
+                t = int(f[1])
+                w = int(f[4])
+            except ValueError:
+                continue
+            last = max(last, t)
+            if now - t <= 86400:
+                recent.append((t, r["hash"], f[2], w))
+            if f[2] in ("yes", "no"):
+                signed_votes.append((t, w if f[2] == "yes" else -w))
+            age = now - t
+            if age <= 3600:
+                c1 += 1
+                y1 += w if f[2] == "yes" else 0
+                n1 += w if f[2] == "no" else 0
+            if age <= 21600:
+                c6 += 1
+                y6 += w if f[2] == "yes" else 0
+                n6 += w if f[2] == "no" else 0
+        st.tempo[r["hash"]] = (y1, n1, y6, n6, last)
+        ends = [now - TREND_H * 3600 * (1 - k / float(TREND_N - 1)) for k in range(TREND_N)]
+        st.trend[r["hash"]] = [sum(w for t, w in signed_votes if t <= e) for e in ends]
+        ty1 += y1
+        tn1 += n1
+        ty6 += y6
+        tn6 += n6
+    st.tempo_tot = (c1, ty1, tn1, c6, ty6, tn6)
+    st.recent = sorted(recent, reverse=True)[:80]
+    st.tempo_at = now
+
+
+def render(st, snap, args, paint, err=""):
+    W, H = shutil.get_terminal_size((140, 45))
+    off = args.utc_offset
+    now = snap["now"]
+    h = snap["h"]
+    bt = st.bt_day
+    out = []
+
+    out.append(paint("DASH GOVERNANCE LIVE", "b", "cyan")
+               + "   %s   height %s   avg block %.0f s (last 48) / %.0f s (last 576)"
+               % ((("%s (UTC%+g)   " % (hms(now, off), off)) if off else "")
+                  + time.strftime("%H:%M:%S UTC", time.gmtime(now)), num(h), st.bt, bt))
+    lw = snap["win"] - h
+    ls = snap["sb"] - h
+    sb_txt = "next SB %s in %s blocks (~%s, ~%s)" % (num(snap["sb"]), num(ls), dur(ls * bt),
+                                                                 time.strftime("%m-%d %H:%M", time.gmtime(now + ls * bt + off * 3600)))
+    if lw > 0:
+        w_txt = paint("CUTOFF (trigger) %s: %d blocks, ~%s, at ~%s (recent pace ~%s)"
+                      % (num(snap["win"]), lw, dur(lw * bt), hm(now + lw * bt, off), hm(now + lw * st.bt, off)),
+                      "yellow", "b")
+    else:
+        w_txt = paint("trigger window OPEN since %s (%d blocks ago)" % (num(snap["win"]), -lw), "magenta", "b")
+    out.append(sb_txt + "   " + w_txt)
+    out.append("budget %s  allocated %s  free %s   threshold %d   proposals %d   triggers %d   votes %s"
+               % (num(snap["budget"], 2), num(snap["alloc"], 2), num(snap["budget"] - snap["alloc"], 2),
+                  snap["thr"], len(snap["rows"]), len(snap["trigs"]), num(snap["votes"])))
+    if st.tempo_tot:
+        c1, y1, n1, c6, y6, n6 = st.tempo_tot
+        out.append("votes cast, all proposals: last 1 h %d (weighted yes %d / no %d)   last 6 h %d (yes %d / no %d)   scanned %s"
+                   % (c1, y1, n1, c6, y6, n6, hm(st.tempo_at, off)))
+    else:
+        out.append("")
+    if err:
+        out.append(paint("RPC error: " + err, "red", "b"))
+    out.append("")
+
+    compact = W < 125
+    name_w = 26 if W >= 110 else 18
+    tempo_cols = not compact
+    spark_w = 0 if compact else TREND_N + 5
+    fixed = 4 + name_w + 42 + (18 if tempo_cols else 0) + 11
+    bar_w = W - fixed - (spark_w + 1 if spark_w else 0) - 1
+    if bar_w < 10 and spark_w:
+        spark_w = 0
+        bar_w = W - fixed - 1
+    bar_w = max(0, bar_w)
+    scale = float(max([snap["thr"] * 1.3] + [r["abs"] for r in snap["rows"]]))
+
+    hdr = "%3s %-*s %8s %5s %5s %4s %3s %5s %5s" % ("#", name_w, "proposal", "DASH", "absY", "yes", "no", "ab", "run", "poll")
+    if tempo_cols:
+        hdr += " %8s %8s" % ("1h y/n", "6h y/n")
+    hdr += " %-9s " % "status"
+    hdr += "%-*s" % (bar_w, "absY vs threshold ┃ %d" % snap["thr"]) if bar_w else ""
+    if spark_w:
+        hdr += " %dh Δ trend" % TREND_H
+    out.append(paint(trunc(hdr, W), "b"))
+
+    trig_lines = []
+    if snap["trigs"]:
+        trig_lines.append("")
+        trig_lines.append(paint("TRIGGERS for superblock %s (leading first)" % num(snap["sb"]), "magenta", "b"))
+        for i, t in enumerate(snap["trigs"][:3]):
+            ours = any(p.startswith(args.highlight) for p in t["props"]) if args.highlight else False
+            trig_lines.append("  %d) %s  absY %d (yes %d / no %d)  poll %s  pays %d, %s DASH%s"
+                              % (i + 1, t["hash"][:8], t["abs"], t["yes"], t["no"], signed(t["dpoll"]),
+                                 len(t["props"]), num(t["total"], 2),
+                                 ("   " + paint("highlighted proposal INCLUDED", "green", "b")) if ours else
+                                 (("   " + paint("highlighted proposal NOT included", "red", "b")) if args.highlight else "")))
+            names = ", ".join(st.names.get(p, p[:8]) for p in t["props"])
+            trig_lines.append("     " + trunc(names, W - 6))
+
+    ev_min = 6
+    room = H - len(out) - 1 - len(trig_lines) - (ev_min + 2) - 1
+    maxrows = args.rows if args.rows else max(5, room)
+    rows = snap["rows"]
+    shown = rows[:maxrows]
+    if args.highlight and not any(r["hash"].startswith(args.highlight) for r in shown):
+        hl = [r for r in rows if r["hash"].startswith(args.highlight)]
+        shown = shown[:max(0, maxrows - 1)] + hl
+
+    for r in shown:
+        i = rows.index(r) + 1
+        hl = bool(args.highlight) and r["hash"].startswith(args.highlight)
+        s = r["status"]
+        tp = st.tempo.get(r["hash"])
+        dim = s in ("later", "ended")
+        if s in ("FUND", "IN-TRIG"):
+            sc = ("green", "b")
+        elif s in ("nobudget", "not-in-T"):
+            sc = ("yellow", "b")
+        elif s.startswith("short"):
+            sc = ("yellow",) if (r["abs"] >= snap["thr"] - 30) else ("red",)
+        else:
+            sc = ("dim",)
+        name = paint("%-*s" % (name_w, trunc(r["name"], name_w)), *(("cyan", "b") if hl else (("dim",) if dim else ())))
+        nums = " %8s %5d %5d %4d %3d %5s %5s" % ("%.2f" % r["amount"] if r["amount"] < 100000 else "%.0f" % r["amount"],
+                                                 r["abs"], r["yes"], r["no"], r["ab"], signed(r["drun"]), signed(r["dpoll"]))
+        line = paint(("▶%2d " if hl else "%3d ") % i, *(("cyan", "b") if hl else ())) + name + paint(nums, *(("dim",) if dim else ()))
+        if tempo_cols:
+            line += " %8s %8s" % (yn(tp[0], tp[1]) if tp else "…", yn(tp[2], tp[3]) if tp else "…")
+        line += " " + paint("%-9s" % s, *sc) + " "
+        if bar_w:
+            line += paint(bar(r["abs"], snap["thr"], scale, bar_w), *sc)
+        if spark_w:
+            series = st.trend.get(r["hash"])
+            if series:
+                seg = "%+4d " % (series[-1] - series[0]) + spark(series, TREND_N)
+            else:
+                seg = "     " + spark(list(st.hist.get(r["hash"], [])), TREND_N)
+            line += " " + paint(seg, "cyan" if hl else "dim")
+        out.append(line)
+    hidden = len(rows) - len(shown)
+    if hidden > 0:
+        out.append(paint("    … %d more proposals below (use --rows or a taller terminal)" % hidden, "dim"))
+
+    out.extend(trig_lines)
+
+    out.append("")
+    room = max(ev_min, H - len(out) - 2)
+    evs = list(st.events)[::-1]
+    if evs:
+        out.append(paint("CHANGES SEEN THIS SESSION (newest first, since %s)" % hm(st.start, off), "b"))
+        take = evs[:max(2, room // 2 - 1)]
+        for ts, txt, hh in take:
+            styled = paint(txt, "cyan", "b") if (args.highlight and hh.startswith(args.highlight)) else txt
+            out.append("  %s  %s" % (hm(ts, off), styled))
+        room -= len(take) + 1
+    out.append(paint("LATEST VOTES on the network (vote time; list refreshes with the %d s scan)" % args.tempo_every, "b"))
+    if not st.recent:
+        out.append(paint("  no votes in the last 24 h", "dim"))
+    for t, hh, outc, w in st.recent[:max(1, room - 1)]:
+        kind = "evonode" if w >= 4 else "masternode"
+        oc = paint("%-7s" % outc, *(("green",) if outc == "yes" else (("red",) if outc == "no" else ("dim",))))
+        nm = st.names.get(hh, hh[:8])
+        nm = paint(nm, "cyan", "b") if (args.highlight and hh.startswith(args.highlight)) else nm
+        out.append("  %s  %s %-2s %-10s  %s" % (hm(t, off), oc, "x%d" % w, kind, nm))
+    out = out[:max(1, H - 1)]
+    out.append(paint("updated %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
+                     % (hms(now, off), args.interval, args.tempo_every,
+                        "" if getattr(args, "frames", False) else " · Ctrl-C quits"), "dim"))
+    return out
+
+
+def write_csv(path, snap):
+    new = not os.path.exists(path)
+    with open(path, "a") as f:
+        if new:
+            f.write("utc,height,hash,name,amount,abs_yes,yes,no,abstain,status\n")
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(snap["now"]))
+        for r in snap["rows"]:
+            f.write('%s,%d,%s,"%s",%.2f,%d,%d,%d,%d,%s\n' % (ts, snap["h"], r["hash"], r["name"].replace('"', "'"),
+                                                              r["amount"], r["abs"], r["yes"], r["no"], r["ab"], r["status"]))
+
+
+def main():
+    args = parse_args()
+    rpc = Rpc(args.cli)
+    tty = sys.stdout.isatty() and not args.once and not args.frames
+    paint = Paint((sys.stdout.isatty() or args.color) and not args.no_color)
+    st = State()
+    st.start = time.time()
+
+    def restore(*_):
+        if tty:
+            sys.stdout.write("\033[?25h\033[?1049l")
+            sys.stdout.flush()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, restore)
+    signal.signal(signal.SIGTERM, restore)
+    if args.frames:  # a feed over ssh ends with its reader: stdin closes when the ssh client goes away
+        import threading
+
+        def watch_stdin():
+            while sys.stdin.buffer.read(4096):
+                pass
+            os._exit(0)
+
+        threading.Thread(target=watch_stdin, daemon=True).start()
+    if tty:
+        sys.stdout.write("\033[?1049h\033[?25l")
+
+    while True:
+        t0 = time.time()
+        err = ""
+        try:
+            snap = poll(rpc, st)
+            if time.time() - st.tempo_at >= args.tempo_every:
+                scan_tempo(rpc, st, snap["rows"])
+            if args.csv:
+                write_csv(args.csv, snap)
+        except Exception as e:  # keep the screen alive through RPC hiccups
+            err = str(e)[:200]
+            snap = st.last
+        if snap is None:
+            sys.stdout.write(("\033[H\033[J" if tty else "") + "waiting for dash-cli: %s\n" % err)
+        else:
+            frame = render(st, snap, args, paint, err)
+            if tty:
+                sys.stdout.write("\033[H" + "\n".join(l + "\033[K" for l in frame) + "\033[J")
+            else:
+                sys.stdout.write("\n".join(frame) + "\n")
+        if args.frames:
+            sys.stdout.write("\f")
+        sys.stdout.flush()
+        if args.once:
+            break
+        time.sleep(max(1.0, args.interval - (time.time() - t0)))
+
+
+if __name__ == "__main__":
+    main()
