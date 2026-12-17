@@ -8,8 +8,11 @@ masternode / evonode votes.
 ![govwatch](docs/screenshot.png)
 
 - **Read-only.** It only runs `dash-cli` queries (`getblockcount`, `getblockhash`,
-  `getblockheader`, `getgovernanceinfo`, `gobject count / list / getcurrentvotes`).
-  It never votes and never writes to the node.
+  `getblockheader`, `getgovernanceinfo`, `getzmqnotifications`,
+  `gobject count / list / getcurrentvotes`) and listens to the node's ZMQ
+  notifications when they are set up. It never votes and never writes to the node.
+- **Real time.** With ZMQ, a new block, vote or governance object refreshes the
+  view within about 2 s; `dash-cli` polling every 30 s stays as the fallback.
 - **No dependencies.** Python 3 standard library only (tested with Python 3.12
   and Dash Core 24.0.7).
 - **Optional video stream.** `govstream.py` renders the same view in colour and
@@ -28,6 +31,27 @@ python3 govwatch.py --csv gov.csv                      # also append every refre
 ```
 
 Times are UTC. `--utc-offset H` adds a local clock next to UTC.
+
+## Real-time updates (ZMQ)
+
+By default (`--zmq auto`) govwatch asks the node which ZMQ feeds it publishes
+(`getzmqnotifications`) and subscribes to the block and governance topics among
+them. Each notification triggers a refresh within about 2 s; a vote or object
+notification also rescans the votes, so the 1h/6h columns and the latest-votes
+list follow at once. Polling with `dash-cli` keeps running as the fallback, and
+the footer shows which feeds are live.
+
+To publish the governance feeds, add to `dash.conf` and restart dashd:
+
+```ini
+zmqpubhashblock=tcp://127.0.0.1:28332
+zmqpubhashgovernancevote=tcp://127.0.0.1:28332
+zmqpubhashgovernanceobject=tcp://127.0.0.1:28332
+```
+
+`--zmq off` turns it off; `--zmq tcp://HOST:PORT` subscribes to an address
+directly. The ZMQ client (ZMTP 3.0, NULL security, subscribe only) is part of
+the script, so `pyzmq` is not needed.
 
 | Column | Meaning |
 |---|---|
