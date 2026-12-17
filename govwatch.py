@@ -16,7 +16,7 @@ Times are UTC; --utc-offset H adds a local clock next to it.
 
 Columns
   absY    yes minus no, weighted (an evonode vote counts 4); this is what funds
-  run     change of absY since the script started
+  run     change of absY since the script started ("run since" in the header)
   poll    change of absY since the previous refresh
   1h/6h   weighted yes/no votes cast in the last 1 h / 6 h (scanned every 5 min)
   status  FUND       above the threshold and fits the budget
@@ -468,9 +468,9 @@ def render(st, snap, args, paint, err=""):
     else:
         w_txt = paint("trigger window OPEN since %s (%d blocks ago)" % (num(snap["win"]), -lw), "magenta", "b")
     out.append(sb_txt + "   " + w_txt)
-    out.append("budget %s  allocated %s  free %s   threshold %d   proposals %d   triggers %d   votes %s"
+    out.append("budget %s  allocated %s  free %s   threshold %d   proposals %d   triggers %d   votes %s   run since %s UTC"
                % (num(snap["budget"], 2), num(snap["alloc"], 2), num(snap["budget"] - snap["alloc"], 2),
-                  snap["thr"], len(snap["rows"]), len(snap["trigs"]), num(snap["votes"])))
+                  snap["thr"], len(snap["rows"]), len(snap["trigs"]), num(snap["votes"]), hm(st.start, 0)))
     if st.tempo_tot:
         c1, y1, n1, c6, y6, n6 = st.tempo_tot
         out.append("votes cast, all proposals: last 1 h %d (weighted yes %d / no %d)   last 6 h %d (yes %d / no %d)   scanned %s"
