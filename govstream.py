@@ -45,6 +45,31 @@ ANCHOR_COL, ANCHOR = 175, "█▁gjpqy|ÅÉ"
 FEED = {}
 
 
+MUSIC_EXT = (".xm", ".s3m", ".mod", ".it", ".ogg", ".mp3", ".wav", ".flac")
+
+
+def music_input(args):
+    """ffmpeg input args for the music loop (tracker modules play through libopenmpt)."""
+    path = os.path.expanduser(args.music)
+    if os.path.isdir(path):
+        files = sorted(os.path.join(path, f) for f in os.listdir(path) if f.lower().endswith(MUSIC_EXT))
+    else:
+        files = [path] if os.path.isfile(path) else []
+    if not files:
+        print("music: none found at %s, streaming silence" % path, file=sys.stderr)
+        return ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+    print("music: %s" % ", ".join(os.path.basename(f) for f in files), file=sys.stderr)
+    if len(files) == 1:
+        return ["-re", "-stream_loop", "-1", "-i", files[0]]
+    work = args.work_dir or "/dev/shm/govstream"
+    os.makedirs(work, exist_ok=True)
+    lst = os.path.join(work, "playlist.txt")
+    with open(lst, "w") as f:
+        for p in files:
+            f.write("file '%s'\n" % p.replace("'", "'\\''"))
+    return ["-re", "-stream_loop", "-1", "-f", "concat", "-safe", "0", "-i", lst]
+
+
 def parse_args():
     argv = sys.argv[1:]
     passthrough = []
@@ -66,6 +91,10 @@ def parse_args():
     ap.add_argument("--bitrate", default="2500k", help="video bitrate cap (default 2500k)")
     ap.add_argument("--font", default="/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
                     help="monospaced TTF font")
+    ap.add_argument("--music", default="~/.config/govstream/music",
+                    help="music file or folder played in a loop (.xm .s3m .mod .it .ogg .mp3 .wav .flac); "
+                         "none found = silence. chiptune.py writes an original track")
+    ap.add_argument("--music-volume", default="0.5", help="music volume factor (default 0.5)")
     ap.add_argument("--work-dir", default="", help="where the text layers live (default: /dev/shm/govstream)")
     args = ap.parse_args(argv)
     if args.mode == "file" and not args.out:
@@ -197,13 +226,15 @@ def main():
             write_layers(parse(frame), args.work_dir)
 
     threading.Thread(target=refresher, daemon=True).start()
+    audio = music_input(args)
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-re",
            "-f", "lavfi", "-i", "color=c=%s:s=%dx%d:r=%d" % (BG, W, H, args.fps),
-           "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+           ] + audio + [
            "-vf", vfilter(args), "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-threads", "2",
            "-pix_fmt", "yuv420p", "-g", str(args.fps * 2),
            "-b:v", args.bitrate, "-maxrate", args.bitrate, "-bufsize", str(2 * int(args.bitrate.rstrip("k"))) + "k",
-           "-c:a", "aac", "-b:a", "64k", "-ar", "44100"] + dest
+           "-af", "volume=%s,aresample=44100" % args.music_volume, "-ac", "2",
+           "-c:a", "aac", "-b:a", "96k", "-ar", "44100"] + dest
     proc = subprocess.Popen(cmd)
 
     def stop(*_):
