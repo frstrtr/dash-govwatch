@@ -2,7 +2,8 @@
 """govwatch.py - live terminal view of Dash governance proposals and votes.
 
 Read-only. It only runs dash-cli queries: getblockcount, getblockhash,
-getblockheader, getgovernanceinfo, gobject count / list / getcurrentvotes.
+getblockheader, getblock, getrawtransaction (coinbase of new blocks),
+getgovernanceinfo, gobject count / list / getcurrentvotes.
 It never votes and never writes to the node. Python standard library only.
 
   python3 govwatch.py                 live view, refresh every 30 s, Ctrl-C quits
@@ -237,6 +238,42 @@ class Paint:
         return "\033[%sm%s\033[0m" % (";".join(self.CODES[s] for s in styles), text)
 
 
+def coinbase_tag(script_hex):
+    """Readable text in a coinbase script: runs of 4+ printable characters with letters in them."""
+    try:
+        b = bytes.fromhex(script_hex)
+    except ValueError:
+        return ""
+    if b and 1 <= b[0] <= 75:          # skip the block height push
+        b = b[1 + b[0]:]
+    mm = b.find(b"\xfa\xbemm")        # merged-mining commitment: marker, 32-byte hash, size, nonce
+    if mm >= 0:
+        b = b[:mm] + b[mm + 44:]
+    words = []
+    for r in re.findall(rb"[\x20-\x7e]{4,}", b):
+        w = r.decode().strip()
+        core = w.replace(" ", "")
+        if core and sum(c.isalpha() for c in core) * 2 >= len(core):   # mostly letters, not hash noise
+            words.append(w)
+    return " ".join(w for w in words if w)[:60]
+
+
+def block_miner(rpc, st, height):
+    """Coinbase text of the block at a height, cached; '' when it has none, '?' when it can't be read."""
+    if height in st.miners:
+        return st.miners[height]
+    try:
+        bh = rpc("getblockhash", height)
+        cb = rpc("getblock", bh, 1)["tx"][0]
+        tag = coinbase_tag(rpc("getrawtransaction", cb, 1, bh)["vin"][0].get("coinbase", ""))
+    except Exception:
+        return "?"
+    if len(st.miners) > 64:
+        st.miners.clear()
+    st.miners[height] = tag
+    return tag
+
+
 class State:
     def __init__(self):
         self.first = {}       # hash -> absY at start
@@ -259,6 +296,9 @@ class State:
         self.rate = []        # weighted votes per 10-minute bucket, oldest first
         self.scanned = False
         self.anim = None      # new-block animation phase 0..1, None when idle
+        self.miners = {}      # height -> coinbase text
+        self.blk_miner = None  # (height, text) of the newest block
+        self.sb_miner = None   # (height, text) of the last superblock, kept until the next one
         self.fx_queue = []    # pending event lists: [("block", h), ("cross", hash), ...]
         self.fx_kinds = None  # events of the animation now playing
         self.fx_plan = None
@@ -542,7 +582,8 @@ def fx_label(kinds, st, snap):
     nm = lambda hh: trunc(st.names.get(hh, hh[:8]), 30)
     ks = {k[0]: k for k in kinds}
     if "superblock" in ks:
-        return "★ SUPERBLOCK %s MINED ★" % num(ks["superblock"][1])
+        who = st.sb_miner[1] if (st.sb_miner and st.sb_miner[0] == ks["superblock"][1]) else ""
+        return "★ SUPERBLOCK %s MINED ★%s" % (num(ks["superblock"][1]), ("  by " + who) if who and who != "?" else "")
     if "selected" in ks:
         return "★ %s PASSED THE THRESHOLD ★" % nm(ks["selected"][1])
     if "trigger" in ks:
@@ -554,7 +595,8 @@ def fx_label(kinds, st, snap):
         return "✓ %s passed the threshold%s" % (nm(crosses[0]), " (+%d more)" % (len(crosses) - 1) if len(crosses) > 1 else "")
     if "show" in ks:
         return "✦ FIREWORKS ✦"
-    return "◆ NEW BLOCK %s ◆" % num(snap["h"])
+    who = st.blk_miner[1] if (st.blk_miner and st.blk_miner[0] == snap["h"]) else ""
+    return "◆ NEW BLOCK %s ◆%s" % (num(snap["h"]), ("  mined by " + who) if who and who != "?" else "")
 
 
 def demo_queue(kind, st, snap):
@@ -563,7 +605,7 @@ def demo_queue(kind, st, snap):
     near = next((r["hash"] for r in rows if r["status"].startswith("short")), rows[0]["hash"] if rows else "")
     trig = snap["trigs"][0]["hash"] if snap["trigs"] else "0" * 8
     one = {"trigger": [("trigger", trig)], "show": [("show", 0)], "block": [("block", snap["h"])], "cross": [("cross", near)], "selected": [("selected", sel or near)],
-           "deadline": [("deadline", snap["sb"])], "superblock": [("superblock", snap["sb"])]}
+           "deadline": [("deadline", snap["sb"])], "superblock": [("superblock", snap["sb"] - snap["cycle"])]}
     order = {"all": ["block", "cross", "selected", "deadline", "superblock"],
              "sizes": ["block", "cross", "selected"]}.get(kind, [kind])
     return [one[k] for k in order]
@@ -605,6 +647,10 @@ def poll(rpc, st):
     win = sb - int(gi["superblockmaturitywindow"])
     sb_epoch = now + (sb - h) * TARGET_SPACING
     cycle = int(gi.get("superblockcycle", 16616) or 16616)
+    if st.blk_miner is None or st.blk_miner[0] != h:
+        st.blk_miner = (h, block_miner(rpc, st, h))
+    if st.sb_miner is None or st.sb_miner[0] != sb - cycle or st.sb_miner[1] == "?":
+        st.sb_miner = (sb - cycle, block_miner(rpc, st, sb - cycle))
     fx = []
     if st.last is not None:
         if st.last["h"] != h:
@@ -827,6 +873,12 @@ def render(st, snap, args, paint, err=""):
     out.append("budget %s  allocated %s  free %s   threshold %d   proposals %d   triggers %d   votes %s   run since %s UTC"
                % (num(snap["budget"], 2), num(snap["alloc"], 2), num(snap["budget"] - snap["alloc"], 2),
                   snap["thr"], len(snap["rows"]), len(snap["trigs"]), num(snap["votes"]), hm(st.start, 0)))
+    mtxt = []
+    if st.blk_miner:
+        mtxt.append("block %s mined by %s" % (num(st.blk_miner[0]), paint(st.blk_miner[1] or "(no coinbase text)", "cyan", "b")))
+    if st.sb_miner:
+        mtxt.append("last superblock %s mined by %s" % (num(st.sb_miner[0]), paint(st.sb_miner[1] or "(no coinbase text)", "yellow", "b")))
+    out.append("   ·   ".join(mtxt))
     if st.tempo_tot:
         c1, y1, n1, c6, y6, n6 = st.tempo_tot
         out.append("votes cast, all proposals: last 1 h %d (weighted yes %d / no %d)   last 6 h %d (yes %d / no %d)   scanned %s"
