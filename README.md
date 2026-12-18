@@ -14,7 +14,7 @@ The events in the demo are replayed, not real, and so are the miner tags (`--dem
 
 - **Read-only.** It only runs `dash-cli` queries (`getblockcount`, `getblockhash`,
   `getblockheader`, `getblock`, `getrawtransaction`, `getgovernanceinfo`, `getzmqnotifications`,
-  `gobject count / list / getcurrentvotes`) and listens to the node's ZMQ
+  `gobject count / list / getcurrentvotes`, `masternode count`) and listens to the node's ZMQ
   notifications when they are set up. It never votes and never writes to the node.
 - **Real time.** With ZMQ, a new block, vote or governance object refreshes the
   view within about 2 s; `dash-cli` polling every 30 s stays as the fallback.
@@ -34,11 +34,14 @@ The events in the demo are replayed, not real, and so are the miner tags (`--dem
 Run it where `dash-cli` can reach a synced Dash Core node:
 
 ```sh
-python3 govwatch.py                                    # live view, refresh every 30 s, Ctrl-C quits
+python3 govwatch.py                                    # live view, refresh every 30 s, q quits
 python3 govwatch.py --highlight fef74843               # mark one proposal (hash prefix)
 python3 govwatch.py --cli "dash-cli -datadir=/data"    # custom dash-cli command
 python3 govwatch.py --once --no-color                  # print one plain frame and exit
 python3 govwatch.py --csv gov.csv                      # also append every refresh to a CSV file
+python3 govwatch.py --interval 60 --tempo-every 600    # ask the node less often (defaults 30 s and 300 s)
+python3 govwatch.py --rows 20                          # show at most 20 proposals
+python3 govwatch.py --once --color | less -R           # keep the colours in a pipe
 ```
 
 Times are UTC. `--utc-offset H` adds a local clock next to UTC.
@@ -91,7 +94,8 @@ the big digits.
 | `Home` / `End` | jump to the first / last proposal |
 | `Enter` or `Space` | open the selected proposal; the same key again returns to the list |
 | `Esc` | back to the list, then to the `--highlight` proposal and the top of the table |
-| `f` | fire a show |
+| `f` | fire a show; `Esc` ends a running one |
+| `q` (or `Ctrl-C`) | quit; `Ctrl-Z` puts the view aside and `fg` brings it back |
 | mouse | a click selects a proposal, a double click opens it, a click in the details goes back to the list, the wheel moves the selection |
 
 While govwatch listens to the mouse, hold `Shift` (on a Mac usually `Option` or `Fn`) to select
@@ -147,14 +151,18 @@ the script, so `pyzmq` is not needed.
 | `absY` | yes minus no, weighted (an evonode vote counts 4); this is what funds |
 | `run` | change of absY since the script started; the start time is shown as `run since` in the header |
 | `poll` | change of absY since the previous refresh |
-| `1h y/n`, `6h y/n` | weighted yes / no votes cast in the last 1 h / 6 h (scanned every 5 min) |
+| `pays` | payment `k` of `n`: the one that falls on the next superblock, counted in real superblocks (`·` = a single payment) |
+| `1h y/n`, `6h y/n` | weighted yes / no votes cast in the last 1 h / 6 h (scanned every 5 min, and right after a vote) |
 | `status` | `FUND` above the threshold and fits the budget · `nobudget` above the threshold, budget used up · `short N` N more absY needed · `later` payment window starts after the next superblock · `ended` window ended before it · `IN-TRIG` / `not-in-T` named / not named in the leading superblock trigger |
 | bar | absY against the funding threshold (the `┃` mark) |
 | `48h Δ trend` | absY change over the last 48 h and its shape, rebuilt from the times of the current votes |
 
 How the status is computed follows Dash Core: the threshold is one tenth of the
 weighted count of enabled masternodes (evonodes weigh 4); proposals at or above
-it are filled into the superblock budget in order of absolute yes; the trigger
+it are filled into the superblock budget in order of absolute yes (at a tie, the
+greater hash first); a proposal takes part when the next superblock, estimated
+with 2.62 minutes a block, falls into its payment window give or take 2 hours;
+only triggers for the next superblock count. The trigger
 cutoff is the superblock height minus the maturity window (1,662 blocks on
 mainnet). Block-time estimates use the average of the last 48 and 576 blocks.
 
@@ -232,6 +240,7 @@ nohup python3 govstream.py youtube > govstream.log 2>&1 & echo $! > govstream.pi
 kill "$(cat govstream.pid)"
 ```
 
+`--fps` and `--bitrate` change the video, `--work-dir` the folder for its text layers (default `/dev/shm/govstream`).
 At the defaults (10 fps, 2500k cap) the stream uses about 1.6 Mbit/s upload,
 roughly 0.7 of a CPU core and 260 MB of memory.
 

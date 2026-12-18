@@ -182,7 +182,9 @@ def feed_command(args):
     gw = ["--frames", "--color"] + args.passthrough
     if args.ssh:
         remote = "COLUMNS=%d LINES=%d %s %s" % (COLS, ROWS, args.remote_cmd, " ".join(shlex.quote(a) for a in gw))
-        return (["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"] + shlex.split(args.ssh_opts)
+        # the keep-alives end a dead connection within a minute; without them the picture would freeze for good
+        return (["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15",
+                 "-o", "ServerAliveCountMax=3"] + shlex.split(args.ssh_opts)
                 + [args.ssh, remote]), None
     env = dict(os.environ, COLUMNS=str(COLS), LINES=str(ROWS))
     return [sys.executable, "-u", os.path.join(HERE, "govwatch.py")] + gw, env
@@ -193,8 +195,8 @@ def frames(args):
     cmd, env = feed_command(args)
     while True:
         # stdin stays an open pipe: when this script ends, govwatch sees EOF and exits (also over ssh)
-        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL)
+        errors = tempfile.TemporaryFile()
+        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
         FEED["proc"] = proc
         buf = b""
         while True:
@@ -208,8 +210,14 @@ def frames(args):
         proc.wait()
         if FEED.get("stop"):
             return
-        print(time.strftime("%H:%M:%S"), "view feed ended (rc %s); restarting in 15 s" % proc.returncode,
-              file=sys.stderr, flush=True)
+        errors.seek(0)
+        why = errors.read().decode("utf-8", "replace").strip().splitlines()[-1:]
+        errors.close()
+        if proc.returncode == 2 and why and "error:" in why[0]:     # a wrong option: another try won't help
+            print(why[0], file=sys.stderr, flush=True)
+            os._exit(2)
+        print(time.strftime("%H:%M:%S"), "view feed ended (rc %s%s); restarting in 15 s"
+              % (proc.returncode, ": " + why[0][:200] if why else ""), file=sys.stderr, flush=True)
         time.sleep(15)
 
 
@@ -264,7 +272,11 @@ def vfilter(args):
 def main():
     args = parse_args()
     feed = frames(args)
-    write_layers(parse(next(feed)), args.work_dir)
+    try:
+        write_layers(parse(next(feed)), args.work_dir)
+    except KeyboardInterrupt:
+        stop_feed()
+        sys.exit(130)
     if args.mode == "preview":
         out = os.path.join(args.work_dir, "preview.png")
         subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
@@ -284,8 +296,15 @@ def main():
         dest = ["-y", "-f", "flv", args.out]
 
     def refresher():
+        failed = False
         for frame in feed:  # the last frame stays on screen while the feed restarts
-            write_layers(parse(frame), args.work_dir)
+            try:
+                write_layers(parse(frame), args.work_dir)
+                failed = False
+            except OSError as e:        # e.g. the disk is full: say so once and go on with the next frame
+                if not failed:
+                    print(time.strftime("%H:%M:%S"), "can't update the picture: %s" % e, file=sys.stderr, flush=True)
+                failed = True
 
     threading.Thread(target=refresher, daemon=True).start()
     # The sound comes from this script through a pipe: when the script ends in any way, the pipe
