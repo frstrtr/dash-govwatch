@@ -234,6 +234,11 @@ def start_zmq(args, rpc, on_topic):
     return subs
 
 
+# The highlighted proposal in "epic" purple: 256-colour SGR codes on a terminal, basic magenta in the stream feed.
+EPIC = {"row": "48;5;54", "text": "1;38;5;231", "fill": "38;5;177", "track": "38;5;135", "thr": "1;38;5;220",
+        "trend": "38;5;183", "ok": "1;38;5;120", "warn": "1;38;5;220", "name": "1;38;5;177"}
+
+
 class Paint:
     CODES = {"b": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33",
              "blue": "34", "magenta": "35", "cyan": "36", "white": "37", "rev": "7"}
@@ -244,7 +249,7 @@ class Paint:
     def __call__(self, text, *styles):
         if not self.on or not styles or not text:
             return text
-        return "\033[%sm%s\033[0m" % (";".join(self.CODES[s] for s in styles), text)
+        return "\033[%sm%s\033[0m" % (";".join(self.CODES.get(s, s) for s in styles), text)   # a raw SGR code passes as is
 
 
 KNOWN_TAGS = (("七彩神仙鱼", "F2Pool"), ("\U0001F41F", "F2Pool"))   # F2Pool signs in Chinese ("discus fish") and with a fish
@@ -1138,6 +1143,8 @@ def render(st, snap, args, paint, err=""):
         hl = [r for r in rows if r["hash"].startswith(args.highlight)]
         shown = shown[:max(0, maxrows - 1)] + hl
 
+    epic = paint.on and st.fx_256
+    hl_name = (EPIC["name"],) if epic else ("magenta", "b")
     for r in shown:
         i = rows.index(r) + 1
         hl = bool(args.highlight) and r["hash"].startswith(args.highlight)
@@ -1152,15 +1159,22 @@ def render(st, snap, args, paint, err=""):
             sc = ("yellow",) if (r["abs"] >= snap["thr"] - 30) else ("red",)
         else:
             sc = ("dim",)
-        name = paint("%-*s" % (name_w, trunc(r["name"], name_w)), *(("cyan", "b") if hl else (("dim",) if dim else ())))
+        base = ("dim",) if dim else ()
+        fill, track, thr_s, trend_s = sc, tuple(x for x in sc if x != "b") or ("dim",), ("b",), ("dim",)   # ░ without bold
+        if hl and epic:
+            sc = (EPIC["ok"],) if s in ("FUND", "IN-TRIG") else ((EPIC["text"],) if dim else (EPIC["warn"],))
+            base, fill, track, thr_s, trend_s = [(EPIC[k],) for k in ("text", "fill", "track", "thr", "trend")]
+        elif hl:
+            base, fill, track, trend_s = ("magenta", "b"), ("magenta", "b"), ("magenta",), ("magenta",)
+        name = paint("%-*s" % (name_w, trunc(r["name"], name_w)), *base)
         pays = "%d/%d" % (r["kpay"], r["npay"]) if r.get("npay", 1) > 1 else "·"
         nums = " %8s %5s %5d %5d %4d %3d %5s" % ("%.2f" % r["amount"] if r["amount"] < 100000 else "%.0f" % r["amount"],
                                              pays, r["abs"], r["yes"], r["no"], r["ab"], signed(r["drun"]))
         if poll_col:
             nums += " %5s" % signed(r["dpoll"])
         age = now - st.pulse.get(r["hash"], -1e9)
-        ns = ("yellow", "b") if age < FRESH_S else (("yellow",) if age < RECENT_S else (("dim",) if dim else ()))
-        line = paint(("▶%2d " if hl else "%3d ") % i, *(("cyan", "b") if hl else ())) + name + paint(nums, *ns)
+        ns = ("yellow", "b") if age < FRESH_S else (("yellow",) if age < RECENT_S else base)
+        line = paint(("▶%2d " if hl else "%3d ") % i, *(base if hl else ())) + name + paint(nums, *ns)
         if tempo_cols:
             line += " %8s %8s" % (yn(tp[0], tp[1]) if tp else "…", yn(tp[2], tp[3]) if tp else "…")
         line += " " + paint("%-9s" % s, *sc) + " "
@@ -1168,8 +1182,7 @@ def render(st, snap, args, paint, err=""):
         if bar_w:
             g = 1.0 if st.anim is None else ease(st.anim)
             cells = bar(r["abs"] * g, snap["thr"], scale, bar_w)
-            track = tuple(x for x in sc if x != "b") or ("dim",)   # ░ in the row colour, without bold
-            line += runs(cells, [sc if c == "▓" else (("b",) if c == "┃" else track) for c in cells], paint)
+            line += runs(cells, [fill if c == "▓" else (thr_s if c == "┃" else track) for c in cells], paint)
         if spark_w:
             series = st.trend.get(r["hash"])
             if series:
@@ -1179,9 +1192,11 @@ def render(st, snap, args, paint, err=""):
             if st.anim is not None:
                 n = int(len(seg) * ease(st.anim))
                 seg = seg[:n] + " " * (len(seg) - n)
-            line += " " + paint(seg, "cyan" if hl else "dim")
-        if hl:
-            line = paint(plain(line).ljust(W - 1), "rev", "b")
+            line += " " + paint(seg, *trend_s)
+        if hl and epic:     # a purple background under the whole row; the colours above it stay
+            cells = cells_of(line)
+            cells += [(" ", "")] * (W - 1 - len(cells))
+            line = line_of([(ch, EPIC["row"] + ";" + (code or EPIC["text"])) for ch, code in cells])
         out.append(line)
     hidden = len(rows) - len(shown)
     if hidden > 0:
@@ -1196,7 +1211,7 @@ def render(st, snap, args, paint, err=""):
         out.append(paint("CHANGES SEEN THIS SESSION (newest first, since %s)" % hm(st.start, off), "b"))
         take = evs[:max(2, room // 2 - 1)]
         for ts, txt, hh in take:
-            styled = paint(txt, "cyan", "b") if (args.highlight and hh.startswith(args.highlight)) else txt
+            styled = paint(txt, *hl_name) if (args.highlight and hh.startswith(args.highlight)) else txt
             out.append("  %s  %s" % (hm(ts, off), styled))
         room -= len(take) + 1
     out.append(paint("LATEST VOTES on the network (time signed in the vote, +Nm = ahead of this clock; list refreshes with the %d s scan)"
@@ -1207,7 +1222,7 @@ def render(st, snap, args, paint, err=""):
         kind = "evonode" if w >= 4 else "masternode"
         oc = paint("%-7s" % outc, *(("green",) if outc == "yes" else (("red",) if outc == "no" else ("dim",))))
         nm = st.names.get(hh, hh[:8])
-        nm = paint(nm, "cyan", "b") if (args.highlight and hh.startswith(args.highlight)) else nm
+        nm = paint(nm, *hl_name) if (args.highlight and hh.startswith(args.highlight)) else nm
         # A voter may sign a time ahead of ours (Dash Core accepts up to 1 h); mark it instead of showing it as plain.
         ahead = int(t - now) // 60
         tt = "%-12s" % (hm(t, off) + (" (+%dm)" % ahead if ahead >= 1 else ""))
@@ -1351,7 +1366,7 @@ def main():
         sys.stdout.flush()
 
     st.highlight = args.highlight or ""
-    st.fx_256 = tty
+    st.fx_256 = sys.stdout.isatty() and not args.frames
     st.ascii_tags = bool(getattr(args, "frames", False))
     keyed = threading.Event()
     if tty and sys.stdin.isatty() and not args.no_anim:  # key f fires a show on demand
