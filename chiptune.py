@@ -8,10 +8,11 @@
 
 Pulse waves, arpeggios, square and triangle basses and noise drums: the sound of the home
 computers and consoles of the 1980s. The tunes are composed for this project (MIT, like the
-rest of the repo), except three classics in the public domain, in 8-bit arrangements of ours:
-The Liberty Bell by John Philip Sousa (1893), In the Hall of the Mountain King by Edvard Grieg
-(1875) and the Toccata and Fugue in D minor, BWV 565, by Johann Sebastian Bach. Every tune loops
-without a gap.
+rest of the repo), except four classics in the public domain, in arrangements of ours: The Liberty
+Bell by John Philip Sousa (1893), In the Hall of the Mountain King by Edvard Grieg (1875), the
+Toccata and Fugue in D minor, BWV 565, by Johann Sebastian Bach and the Gnossienne No. 1 by Erik
+Satie (1890). Three of them also growl: overdriven bass, crushed drums. Every tune loops without a
+gap.
 """
 import functools
 import math
@@ -78,6 +79,47 @@ def noise(length, vol, rng, hp):
     return out
 
 
+# the machine voices: a growling bass, crushed noise and struck metal
+
+@functools.lru_cache(maxsize=4096)
+def growl(length, f, vol, bright):
+    """Two detuned saws and a square an octave below, through a closing low-pass filter and an overdrive."""
+    out, a, b, c, low, rel = [], 0.0, 0.0, 0.0, 0.0, min(length, 300)
+    for i in range(length):
+        a = (a + f * 1.004 / SR) % 1.0
+        b = (b + f * 0.996 / SR) % 1.0
+        c = (c + f * 0.5 / SR) % 1.0
+        x = (2 * a - 1) + (2 * b - 1) + (0.7 if c < 0.5 else -0.7)
+        low += (0.04 + bright * math.exp(-i / (SR * 0.09))) * (x - low)
+        out.append(vol * math.tanh(2.2 * low) * ((length - i) / rel if i > length - rel else min(1.0, i / 60.0)))
+    return out
+
+
+def crushed(length, vol, rng, hold):
+    """Noise that keeps each value for `hold` samples, like a cheap sampler."""
+    out, x = [], 0.0
+    for i in range(length):
+        if i % hold == 0:
+            x = rng.uniform(-1, 1)
+        out.append(vol * math.exp(-i / (length * 0.35)) * x)
+    return out
+
+
+def metal(length, vol):
+    """Two square waves with no common pitch, multiplied: a struck pipe."""
+    return [vol * math.exp(-i / (length * 0.22)) * (1 if i * 411.0 / SR % 1 < 0.5 else -1) * (1 if i * 587.3 / SR % 1 < 0.5 else -1)
+            for i in range(length)]
+
+
+def kit(name, rng):
+    """The sounds for the drum lines of a part: kick, snare, hat and, in the machine kit, metal."""
+    if name == "machine":
+        return ([[0.75 * math.tanh(4 * x) for x in kick()]], [crushed(int(SR * 0.22), 0.34, rng, 7) for _ in range(4)],
+                [crushed(int(SR * 0.03), 0.10, rng, 2) for _ in range(4)], [metal(int(SR * 0.30), 0.13)])
+    snares = [noise(int(SR * 0.10), 0.20, rng, False) for _ in range(4)]
+    return [kick()], snares, [noise(int(SR * 0.025), 0.09, rng, True) for _ in range(4)]
+
+
 # ---- the govwatch theme -----------------------------------------------------------------
 
 # A minor: Am F C G | Am F G E, twice; the second pass lifts the lead an octave and adds an echo
@@ -136,7 +178,7 @@ def render_theme():
 # Chords: one per bar, "/" splits a bar in two halves.
 # bass: a text like the lead, or one bar of (interval above the root, length) pairs.
 # comp: "arp" = held 50 Hz arpeggio, "broken" = plucked chord tones, "pah" = off-beat stabs,
-#       "organ" = held chord.
+#       "organ" = held chord, "drone" = the root as a low growl.
 # drums: one bar for kick, snare and hat; a line shorter than the bar has longer steps.
 # A part may have its own bpm, comp, duty and echo; gate < 1 makes the short notes staccato.
 
@@ -179,6 +221,50 @@ def king(a, bpm, up, drums, run=False, **more):
     lead, chords = (KING_A, KING_CHORDS_A) if a else (KING_B, KING_CHORDS_B)
     bass = (KING_RUN_A if a else KING_RUN_B.rstrip("| ")) if run else (KING_BASS_A if a else KING_BASS_B)
     return dict(chords=chords, lead=lead, bass=bass, bpm=bpm, up=up, drums=drums, repeat=2, **more)
+
+
+def half_time(text):
+    """The same notes twice as long: every half bar becomes a bar (16 steps a bar)."""
+    out, cur, t = [], [], 0
+    for tok in text.replace("|", " ").split():
+        note, ln = tok.split(".")
+        cur.append("%s.%d" % (note, 2 * int(ln)))
+        t += int(ln)
+        if t % 8 == 0:
+            out.append(" ".join(cur))
+            cur = []
+    return " | ".join(out)
+
+
+# the machine version: bass patterns in steps, (interval above the root, length)
+PUMP = ((0, 3), (0, 3), (0, 2), (None, 2), (0, 2), (0, 1), (0, 1), (12, 2))
+DRIVE = ((0, 1), (0, 1), (12, 1), (0, 1), (0, 1), (0, 1), (12, 1), (0, 1), (0, 1), (0, 1), (12, 1), (0, 1), (6, 1), (0, 1), (12, 1), (1, 1))
+
+
+def machine(a, drums, bass=PUMP, **more):
+    return dict(dict(chords=KING_CHORDS_A if a else KING_CHORDS_B, lead=KING_A if a else KING_B, bass=bass, drums=drums,
+                     repeat=2, comp="drone"), **more)
+
+
+# the four themes of the Gnossienne: melody and chords
+SATIE = {
+    1: ("""r.4 C5.2 Eb5.2 D5.4 C5.4 | C5.1 B4.7 C5.1 B4.7 | r.4 C5.2 Eb5.2 D5.4 C5.4 | E5.1 F5.7 E5.1 F5.7 |
+        r.4 C5.2 Eb5.2 D5.4 C5.4 | C5.1 B4.7 Ab4.1 G4.7 | F4.1 G4.3 F4.1 G4.9 r.2 | Ab4.1 G4.3 G4.1 F4.11 | r.16""",
+        "Fm | Fm | Fm | Fm | Fm | Fm | Cm | Fm | Fm"),
+    2: ("Ab4.1 Bb4.7 Ab4.1 G4.7 | Ab4.1 Bb4.7 Ab4.1 G4.7 | Ab4.1 G4.3 G4.1 F4.11 | r.16", "Bbm | Bbm | Fm | Fm"),
+    3: ("""r.2 C5.2 D5.2 E5.2 F5.2 G5.2 B5.2 G5.2 | F5.4 G5.1 F5.11 | G5.1 F5.7 F5.1 E5.7 | Db5.1 C5.7 C5.1 B4.7 |
+        Ab4.1 G4.3 G4.1 F4.11 | r.16""", "Fm | Fm | Fm | Fm | Fm | Fm"),
+    4: ("r.4 C5.2 Eb5.2 D5.4 C5.4 | C5.1 B4.15 | r.4 C5.2 Eb5.2 D5.4 C5.4 | E5.1 F5.15", "Fm | Fm | Fm | Fm"),
+}
+HUSH = ("................", "................", "................", "............x...")
+STEPS = ("x.........x.....", "................", "....x.......x...", "......x.........")
+MARCH = ("x.....x...x.....", "....x.......x...", "x.x.x.x.x.x.x.xx", "..............x.")
+GRIND = ("x..x..x...x..x..", "....x.......x..x", "x.xxx.xxx.xxx.xx", "..x.......x...x.")
+
+
+def satie(theme, drums, **more):
+    lead, chords = SATIE[theme]
+    return dict(dict(lead=lead, chords=chords, drums=drums, bass=((0, 5), (None, 1), (0, 2), (None, 2), (0, 4), (0, 2))), **more)
 
 
 FUGUE_BASS = """
@@ -268,24 +354,65 @@ SONGS = {
                  lead="r.1 G#4.1 A4.1 A#4.1 B4.4 r.8 | r.1 G#4.1 A4.1 A#4.1 B4.4 r.8",
                  drums=("....x...........", "....x...........", "....x...........")),
         ]),
-    "toccata": dict(
-        about="Toccata and Fugue in D minor, BWV 565, by Johann Sebastian Bach (public domain)",
-        bpm=92, beat=24, bar=96, comp="organ", duty=0.5, lead_vol=0.15, bass_vol=0.15, bass_duty=0.25, bass_decay=1.5,
+    "mountain-king-machine": dict(
+        about="the same piece as a machine: growling bass, crushed drums, a slow build, twice as long",
+        bpm=136, beat=4, bar=16, comp="drone", duty=0.125, lead_vol=0.12, bass_vol=0.20, bass_duty=0.5, growl=0.35,
+        kit="machine", detune=0.007, gate=0.75, echo=False, drive=1.6,
         parts=[
-            dict(chords="r | r | r | C#o | C#o/D", drums=NO_DRUMS,
+            dict(chords="Bm | Bm | Bm | Bm", lead="r.16 | r.16 | r.16 | r.8 F4.2 E4.2 C4.2 A#3.2", bass=((None, 16),),
+                 drums=("................", "................", "x...x...x...x.x.", "............x...")),
+            machine(True, ("................", "................", "x...x...x...x.x.", "............x..."), bass=((None, 16),), lead_vol=0.07),
+            machine(False, ("x.......x.......", "................", "x.x.x.x.x.x.x.xx", "............x...")),
+            machine(True, ("x...x...x...x...", "............x...", "x.x.x.x.x.x.x.xx", "......x.........")),
+            machine(False, ("x...x...x...x...", "....x.......x...", "x.xxx.xxx.xxx.xx", "......x.......x.")),
+            dict(chords="Bm | Bm | B5 | B5 | Bm | Bm | D | D", lead=half_time(KING_A), up=12, bass=((None, 16),),
+                 drums=("x...............", "................", "........x.......", "....x.....x.....")),
+            machine(True, ("x...x...x...x...", "....x.......x...", "x.xxx.xxx.xxx.xx", "......x...x....."), bass=DRIVE, up=12, harmony=True),
+            machine(False, ("x...x...x...x.x.", "....x.......x..x", "xxxxxxxxxxxxxxxx", "..x...x...x...x."), bass=DRIVE, up=12, harmony=True),
+            machine(True, ("x..xx..xx..xx.x.", "....x..x....x.xx", "xxxxxxxxxxxxxxxx", "x.....x...x....."), bass=DRIVE, up=12, harmony=True,
+                    lead_vol=0.16),
+            dict(chords="Bm/r | Bm/r | Bm/r | Bm", up=12, harmony=True, bass=((0, 2), (None, 14)),
+                 lead="B4.2 r.14 | B4.2 r.14 | B4.2 r.2 B4.2 r.2 B4.2 r.6 | B3.16",
+                 drums=("x...............", "x...............", "................", "x.......x.......")),
+        ]),
+    "toccata": dict(
+        about="Toccata and Fugue in D minor, BWV 565, by Johann Sebastian Bach (public domain), as a machine",
+        bpm=92, beat=24, bar=96, comp="organ", duty=0.5, lead_vol=0.13, bass_vol=0.17, bass_duty=0.25, growl=0.30,
+        kit="machine", detune=0.006, drive=1.5,
+        parts=[
+            dict(chords="r | r | r | C#o | C#o/D",
+                 drums=("x...............", "................", "................", "x.......x......."),
                  lead=TOCCATA_OPEN + " | C#4.6 E4.6 G4.6 Bb4.6 C#5.6 E5.66 | E5.24 D5.48 r.18 C#4.6",
                  bass=octave(TOCCATA_OPEN, -1) + " | D2.96 | D2.96"),
-            dict(chords="r | r | r | r | r | r | r/C#o | Dm/r", drums=NO_DRUMS,
+            dict(chords="r | r | r | r | r | r | r/C#o | Dm/r",
+                 drums=("x...x...x...x...", "....x.......x...", "..x...x...x...x.", "..............x."),
                  lead=TOCCATA_RISE + "C#5.6 | " + octave(TOCCATA_RISE, 1) + "A5.6 | " + TOCCATA_FALL + " G4.48 | "
                       "F4.36 r.6 A4.6 D5.6 E5.6 F5.6 D5.6 E5.6 F5.6 G5.6 E5.6",
                  bass=octave(TOCCATA_RISE, -1) + "C#4.6 | " + TOCCATA_RISE + "A4.6 | " + octave(TOCCATA_FALL, -1)
                       + " D2.48 | D2.36 r.60"),
             dict(chords="Dm | Dm | Dm", comp="", lead=TOCCATA_RUN, bass=" | ".join(["A2.12 " * 8] * 2) + " | " + "A2.12 " * 8,
-                 drums=("x...x...x...x...", "................", "..x...x...x...x.")),
+                 drums=("x...x...x...x...", "....x.......x.xx", "x.x.x.x.x.x.x.x.", "......x.........")),
             dict(chords="Dm/r | Dm | Dm/Gm | Gm | Gm | Cm/F | Bb/Eb | A7/Dm | C#o/Dm | C#o/r | Dm | Dm | Gm/C7 | F/Bb | "
-                        "Em/A7 | Dm/Bb | Gm/Bb | r/A", comp="arp",
+                        "Em/A7 | Dm/Bb | Gm/Bb | r/A", comp="drone",
                  lead="D3.48 r.6" + FUGUE.strip()[len("r.54"):], bass=FUGUE_BASS,
-                 drums=("x.....x.x.......", "....x.......x...", "..x...x...x...x.")),
+                 drums=("x..x..x...x..x..", "....x.......x...", "x.xxx.xxx.xxx.xx", "......x.......x.")),
+        ]),
+    "gnossienne": dict(
+        about="Gnossienne No. 1 by Erik Satie (1890, public domain), as a slow machine",
+        bpm=92, beat=4, bar=16, comp="pah", pah=(4, 4), duty=0.25, lead_vol=0.14, bass_vol=0.19, bass_duty=0.5, growl=0.22,
+        kit="machine", detune=0.006, echo=False, drive=1.5,
+        parts=[
+            dict(chords="Fm | Fm", lead="r.16 | r.16", bass=((0, 16),), drums=HUSH),
+            satie(1, HUSH, bass=((0, 16),)),
+            satie(2, STEPS, bass=((0, 16),), repeat=2),
+            satie(1, MARCH),
+            satie(2, MARCH, repeat=2),
+            satie(3, GRIND, up=12, harmony=True),
+            satie(2, GRIND, harmony=True),
+            satie(4, STEPS, bass=((0, 16),)),
+            satie(3, GRIND, up=12, harmony=True, repeat=2),
+            satie(2, MARCH, harmony=True),
+            dict(chords="Fm | Fm", lead="r.16 | r.16", bass=((0, 16),), drums=STEPS),
         ]),
     "silent-corridor": dict(
         about="a night patrol: low pulse, long shadows",
@@ -403,8 +530,7 @@ def render_song(song):
             total += size * step
     mix = [0.0] * total
     rng = random.Random(song["bpm"])
-    snares = [noise(int(SR * 0.10), 0.20, rng, False) for _ in range(4)]
-    hats = [noise(int(SR * 0.025), 0.09, rng, True) for _ in range(4)]
+    sounds = kit(song.get("kit"), rng)
     tr = song.get("transpose", 0)
     for p, again, start, step, size in parts:
         chords = parse_chords(p["chords"], bar)
@@ -425,7 +551,10 @@ def render_song(song):
                     t += ln
         fade = song.get("bass_decay", 4.0 if song["bass_duty"] else 1.5)
         for t, ln, n in bass:
-            play(t, ln * step - 300, (hz(n),), song["bass_vol"], song["bass_duty"], fade)
+            if song.get("growl"):
+                add(mix, start + t * step, growl(ln * step - 200, hz(n), song["bass_vol"], song["growl"]))
+            else:
+                play(t, ln * step - 300, (hz(n),), song["bass_vol"], song["bass_duty"], fade)
         # chords
         comp = p.get("comp", song["comp"])
         late, short = song.get("pah", (2, 1))
@@ -438,6 +567,8 @@ def render_song(song):
             elif comp == "organ":
                 for n in ch:
                     play(t, bar // 2 * step - 300, (hz(n),), 0.06, 0.5, 0.8)
+            elif comp == "drone":
+                add(mix, start + t * step, growl(bar // 2 * step, hz(33 + (ch[0] - 9) % 12), 0.09, 0.02))
             elif comp == "broken":
                 for k in range(0, bar // 2):
                     play(t + k, step - 60, (hz(ch[(0, 1, 2, 1)[k % 4] % len(ch)] + 12),), 0.08, 0.125, 9.0)
@@ -445,7 +576,7 @@ def render_song(song):
                 play(t + late, short * step - 300, tuple(hz(n + 12) for n in ch[-3:]), 0.11, 0.125, 5.0)
         # lead, with an echo and a second voice on the later passes
         full = again or p.get("up")
-        vol = song.get("lead_vol", 0.13)
+        vol = p.get("lead_vol", song.get("lead_vol", 0.13))
         for t, ln, n in parse_notes(p["lead"], bar):
             if n is None:
                 continue
@@ -454,13 +585,16 @@ def render_song(song):
             if ln < bar // 2:
                 length = int(length * song.get("gate", 1))
             play(t, length, (hz(n),), vol, song["duty"], 1.5, 0.006)
+            if song.get("detune"):                      # a second voice a little off, and one an octave below
+                play(t, length, (hz(n) * (1 + song["detune"]),), vol * 0.7, 0.5, 1.5)
+                play(t, length, (hz(n - 12) * (1 - song["detune"]),), vol * 0.6, 0.25, 1.5)
             if full and bar == 16 and song.get("echo", True):
                 play(t + 3, length, (hz(n),), vol * 0.3, song["duty"], 1.5, 0.006)
             if full and p.get("harmony") and at(t):
                 below = max(c + 12 * o for c in at(t) for o in range(-2, 4) if c + 12 * o <= n - 3)
                 play(t, length, (hz(below),), vol * 0.5, 0.5, 1.5)
         # drums
-        for line, hits in zip(p["drums"], ([kick()], snares, hats)):
+        for line, hits in zip(p["drums"], sounds):
             wide = bar // len(line)                     # steps per character
             for t in range(0, size, wide):
                 if line[t // wide % len(line)] == "x":
@@ -469,6 +603,8 @@ def render_song(song):
             n = int(step * 1.6)
             add(mix, start + (size - 2) * step, [0.5 * a * (1 if (i * (95 - 45 * i / n) / SR) % 1 < 0.3 else -0.6)
                                                  for i, a in enumerate(tone(n, (63.0, 41.0), 0.5, 0.5, 2.0))])
+    if song.get("drive"):
+        mix = [math.tanh(song["drive"] * x) for x in mix]
     level = math.sqrt(sum(x * x for x in mix) / len(mix))
     return [x * LOUDNESS / level for x in mix]
 
