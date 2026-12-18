@@ -32,6 +32,7 @@ Columns
 """
 import argparse
 import json
+import math
 import re
 import os
 import shlex
@@ -334,6 +335,17 @@ def poll(rpc, st):
     win = sb - int(gi["superblockmaturitywindow"])
     sb_epoch = now + (sb - h) * TARGET_SPACING
     cycle = int(gi.get("superblockcycle", 16616) or 16616)
+    if st.last is not None and st.last.get("sb") != sb:
+        # the superblock was mined: start a new tracking cycle
+        st.first.clear()
+        st.hist.clear()
+        st.pulse.clear()
+        st.events.clear()
+        st.prev = None
+        st.prev_trig = {}
+        st.start = now
+        st.events.append((now, "SUPERBLOCK %s mined: tracking reset, next superblock %s"
+                          % (num(st.last["sb"]), num(sb)), ""))
 
     rows = []
     for hh, p in props.items():
@@ -348,6 +360,15 @@ def poll(rpc, st):
                          abs=int(p.get("AbsoluteYesCount", 0)), yes=int(p.get("YesCount", 0)),
                          no=int(p.get("NoCount", 0)), ab=int(p.get("AbstainCount", 0))))
     rows.sort(key=lambda r: (-r["abs"], r["hash"]))
+
+    # multi-month proposals: payment k of n, counting superblocks inside [start, end]
+    cyc_s = cycle * TARGET_SPACING
+    for r in rows:
+        j0 = math.ceil((r["start"] - sb_epoch) / cyc_s)
+        j1 = math.floor((r["end"] - sb_epoch) / cyc_s)
+        n = max(0, j1 - j0 + 1)
+        r["npay"] = n
+        r["kpay"] = (1 - j0) if j0 <= 0 <= j1 else (0 if j0 > 0 else n)
 
     alloc = 0.0
     for r in rows:
@@ -534,7 +555,7 @@ def render(st, snap, args, paint, err=""):
     name_w = 26 if W >= 110 else 18
     tempo_cols = not compact
     spark_w = 0 if compact else TREND_N + 5
-    fixed = 4 + name_w + 42 + (18 if tempo_cols else 0) + 11
+    fixed = 4 + name_w + 48 + (18 if tempo_cols else 0) + 11
     bar_w = W - fixed - (spark_w + 1 if spark_w else 0) - 1
     if bar_w < 10 and spark_w:
         spark_w = 0
@@ -542,7 +563,7 @@ def render(st, snap, args, paint, err=""):
     bar_w = max(0, bar_w)
     scale = float(max([snap["thr"] * 1.3] + [r["abs"] for r in snap["rows"]]))
 
-    hdr = "%3s %-*s %8s %5s %5s %4s %3s %5s %5s" % ("#", name_w, "proposal", "DASH", "absY", "yes", "no", "ab", "run", "poll")
+    hdr = "%3s %-*s %8s %5s %5s %5s %4s %3s %5s %5s" % ("#", name_w, "proposal", "DASH", "pays", "absY", "yes", "no", "ab", "run", "poll")
     if tempo_cols:
         hdr += " %8s %8s" % ("1h y/n", "6h y/n")
     hdr += " %-9s " % "status"
@@ -589,8 +610,9 @@ def render(st, snap, args, paint, err=""):
         else:
             sc = ("dim",)
         name = paint("%-*s" % (name_w, trunc(r["name"], name_w)), *(("cyan", "b") if hl else (("dim",) if dim else ())))
-        nums = " %8s %5d %5d %4d %3d %5s %5s" % ("%.2f" % r["amount"] if r["amount"] < 100000 else "%.0f" % r["amount"],
-                                                 r["abs"], r["yes"], r["no"], r["ab"], signed(r["drun"]), signed(r["dpoll"]))
+        pays = "%d/%d" % (r["kpay"], r["npay"]) if r.get("npay", 1) > 1 else "·"
+        nums = " %8s %5s %5d %5d %4d %3d %5s %5s" % ("%.2f" % r["amount"] if r["amount"] < 100000 else "%.0f" % r["amount"],
+                                                 pays, r["abs"], r["yes"], r["no"], r["ab"], signed(r["drun"]), signed(r["dpoll"]))
         age = now - st.pulse.get(r["hash"], -1e9)
         ns = ("yellow", "b") if age < FRESH_S else (("yellow",) if age < RECENT_S else (("dim",) if dim else ()))
         line = paint(("▶%2d " if hl else "%3d ") % i, *(("cyan", "b") if hl else ())) + name + paint(nums, *ns)
