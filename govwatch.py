@@ -57,7 +57,9 @@ RATE_BUCKETS = 18  # 3 h of 10-minute buckets in the vote-rate strip
 ANIM_FRAMES = 14   # new-block animation: frames and seconds per frame
 ANIM_STEP = 0.11
 # fireworks: frames per event; the biggest event in a refresh sets the length
-FX_FRAMES = {"block": 16, "cross": 24, "deadline": 32, "trigger": 32, "show": 40, "selected": 44, "superblock": 64}
+FX_FRAMES = {"block": 16, "cross": 24, "deadline": 32, "trigger": 32, "show": 40, "selected": 44, "superblock": 64, "c2pool": 96, "novote": 30}
+SNAKE_RAMP = (118, 46, 40, 34, 28, 22)   # head to tail, 256 colours
+SNAKE_A, SNAKE_B, SNAKE_C = 0.08, 0.80, 0.97   # view dims until A, the game runs until B, view is back by C
 # 256-colour ramps, bright to dark: particles fade along them as they fall
 RAMP = {"red": (196, 160, 124, 88, 52), "yellow": (226, 220, 178, 136, 94), "green": (46, 40, 34, 28, 22),
         "cyan": (51, 45, 37, 30, 23), "magenta": (201, 165, 129, 91, 54), "blue": (39, 33, 27, 25, 18),
@@ -93,7 +95,7 @@ def parse_args():
     ap.add_argument("--no-anim", action="store_true", help="no new-block animation or fireworks")
     ap.add_argument("--demo-anim", dest="demo_fx", action="store_const", const="sizes",
                     help="play a small, a big and the biggest show once at start (same as --demo-fx sizes)")
-    ap.add_argument("--demo-fx", choices=["block", "cross", "selected", "trigger", "deadline", "superblock", "show", "sizes", "all"],
+    ap.add_argument("--demo-fx", choices=["block", "novote", "cross", "selected", "trigger", "deadline", "superblock", "c2pool", "show", "sizes", "all"],
                     help="play this event's fireworks once at start (all = each in turn), then run normally")
     ap.add_argument("--zmq", default="auto",
                     help="auto (default): ask the node (getzmqnotifications) for its block and governance feeds; "
@@ -463,11 +465,126 @@ def line_of(cells):
     return "".join(out)
 
 
+def plan_snake(rng, W, H, h):
+    """A snake that runs in straight stretches to eat the letters of c2pool, one after another."""
+    word = "c2pool"
+    food = [(rng.randint(4, max(5, H - 4)), rng.randint(4, max(5, W - 8)), ch) for ch in word]
+    r, c = H - 3, 2
+    path, eat = [(r, c)], []
+    for fr, fc, _ in food:
+        while (r, c) != (fr, fc):
+            dr, dc = fr - r, fc - c
+            if dc and (not dr or rng.random() < 0.6):
+                k, step = min(abs(dc), rng.randint(6, 22)), (0, 1 if dc > 0 else -1)
+            else:
+                k, step = min(abs(dr), rng.randint(2, 6)), (1 if dr > 0 else -1, 0)
+            for _ in range(k):
+                r, c = r + step[0], c + step[1]
+                path.append((r, c))
+        eat.append(len(path) - 1)
+    rank = [[rng.random() for _ in range(W)] for _ in range(H)]
+    return dict(path=path, eat=eat, food=food, len0=10, grow=9, rank=rank, label="c2pool MINED BLOCK %s" % num(h))
+
+
+def snake_fx(out, plan, p, W, c256):
+    """Dim the view, play the snake over it, then dissolve the view back."""
+    sn = plan.get("snake")
+    if not sn:
+        return out
+    grid = [cells_of(l) for l in out]
+    H = len(grid)
+    for row in grid:
+        if len(row) < W - 1:
+            row.extend([(" ", "")] * (W - 1 - len(row)))
+    dimc = "38;5;239" if c256 else "2"
+    shim = "1;38;5;46" if c256 else "1;32"
+    for r, row in enumerate(grid):
+        rk = sn["rank"][min(r, len(sn["rank"]) - 1)]
+        for c, (ch, code) in enumerate(row):
+            k = rk[c % len(rk)]
+            if p < SNAKE_A:
+                dim = k < p / SNAKE_A
+            elif p < SNAKE_B:
+                dim = True
+            else:
+                t = (p - SNAKE_B) / (SNAKE_C - SNAKE_B)
+                dim = k >= t
+                if not dim and k > t - 0.15 and ch != " ":
+                    row[c] = (ch, shim)            # freshly restored cells glow green
+                    continue
+            if dim:
+                row[c] = (ch, dimc if ch != " " else "")
+    path, L = sn["path"], len(sn["path"])
+    g0 = SNAKE_A * 0.5
+    if p >= g0:
+        idx = min(L - 1, int(min(1.0, (p - g0) / (SNAKE_B - g0)) * (L - 1)))
+        eaten = sum(1 for e in sn["eat"] if e < idx)
+        length = sn["len0"] + sn["grow"] * eaten
+        if p > SNAKE_B:                            # it leaves tail first
+            length = int(length * max(0.0, 1 - (p - SNAKE_B) / 0.1))
+        body = path[max(0, idx - length):idx + 1] if length > 0 else []
+        n = len(body)
+        for j, (r, c) in enumerate(body):
+            if 0 <= r < H and 0 <= c < W - 1:
+                if j == n - 1:
+                    grid[r][c] = ("●", ("1;38;5;%d" % SNAKE_RAMP[0]) if c256 else "1;33")
+                else:
+                    lvl = 1 + int((n - 1 - j) * (len(SNAKE_RAMP) - 1) / float(max(1, n)))
+                    lvl = min(lvl, len(SNAKE_RAMP) - 1)
+                    grid[r][c] = ("█" if lvl <= 2 else ("▓" if lvl <= 4 else "▒"),
+                                  ("38;5;%d" % SNAKE_RAMP[lvl]) if c256 else ("1;32" if lvl <= 3 else "32"))
+        if p < SNAKE_B and eaten < len(sn["food"]):
+            fr, fc, letter = sn["food"][eaten]
+            if 0 <= fr < H and 0 <= fc < W - 1:
+                blink = int(p * plan["frames"]) % 2 == 0
+                grid[fr][fc] = (letter, ("1;97;41" if blink else "1;93;41") if c256 else ("1;31" if blink else "1;33"))
+        if p < SNAKE_B + 0.05 and H > 2:
+            word = "".join(f[2] for f in sn["food"])
+            got = " ".join(word[:eaten] + "_" * (len(word) - eaten))
+            title = "  ★ %s ★   snake: %s  " % (sn["label"], got)
+            c0 = max(0, (W - 1 - len(title)) // 2)
+            for i, ch in enumerate(title[:W - 1]):
+                if c0 + i < W - 1:
+                    grid[1][c0 + i] = (ch, "1;30;102" if c256 else "1;32")
+    return [line_of(g) for g in grid]
+
+
+def pacman_fx(out, plan, p, W, c256):
+    """Pac-man runs along a row and eats it; a ghost follows and the row comes back behind it."""
+    if not plan.get("pac"):
+        return out
+    grid = [cells_of(l) for l in out]
+    H = len(grid)
+    f = int(p * plan["frames"])
+    span = 1.0 - max(t0 for _, t0 in plan["pac"])
+    for r, t0 in plan["pac"]:
+        q = (p - t0) / span
+        if not (0 <= r < H and 0 <= q <= 1):
+            continue
+        row = grid[r]
+        if len(row) < W - 1:
+            row.extend([(" ", "")] * (W - 1 - len(row)))
+        x = int(q * (W + 24)) - 2
+        gx = x - 18
+        for c in range(W - 1):
+            if gx < c < x:
+                row[c] = (" ", "")                                # eaten
+        if x < W - 4 and f % 2 == 0:
+            row[W - 4] = ("●", "1;93" if c256 else "1;33")     # the power pellet at the end of the row
+        if 0 <= x < W - 1:
+            row[x] = (("ᗧ" if f % 2 == 0 else "●") if c256 else ("C" if f % 2 == 0 else "O"), "1;93" if c256 else "1;33")
+        if 0 <= gx < W - 1:
+            row[gx] = ("ᗣ" if c256 else "M", ("1;91" if f % 4 < 2 else "1;95") if c256 else "1;31")
+    return [line_of(g) for g in grid]
+
+
 def plan_fx(kinds, st, W, H, seed):
     rng = random.Random(seed)
     frames = max(FX_FRAMES[k[0]] for k in kinds)
     dur = min(0.95, 13.0 / frames)       # each burst lives about 13 frames
     bursts = []
+    snake = None
+    pac = []
 
     def shells(n, rmin, rmax, cols, flash=False, crackle=False):
         for _ in range(n):
@@ -484,6 +601,23 @@ def plan_fx(kinds, st, W, H, seed):
                                    cols=cols, flash=flash, t0=min(1 - dur, w * dur * 0.6), dur=dur))
 
     for k in kinds:
+        if k[0] == "c2pool":           # a block mined by c2pool: the snake game
+            snake = plan_snake(rng, W, H, k[1])
+            gfr = SNAKE_A * 0.5
+            for e, (fr, fc, _) in zip(snake["eat"], snake["food"]):
+                t0 = min(1 - dur, gfr + (SNAKE_B - gfr) * e / float(len(snake["path"]) - 1))
+                bursts.append(dict(kind="shell", pop=True, r0=fr, c0=fc, R=6, n=14, rot=rng.random() * 6.3,
+                                   cols=["green", "yellow", "white"], flash=True, crackle=False, t0=t0, dur=dur))
+            for _ in range(10):         # the finale while the view comes back
+                bursts.append(dict(kind="shell", r0=rng.randint(2, max(3, H * 2 // 3)), c0=rng.randint(4, max(5, W - 6)),
+                                   R=rng.uniform(7, 15), n=rng.choice((12, 14, 16)), rot=rng.random() * 6.3,
+                                   cols=FX_COLS + ["white"], flash=True, crackle=False,
+                                   t0=rng.uniform(SNAKE_B - 0.06, 1 - dur), dur=dur))
+            continue
+        if k[0] == "novote":           # a pac-man eats the proposal's row, a ghost puts it back
+            pos = st.rowpos.get(k[1])
+            pac.append((pos[0] if pos else H // 2, 0.08 * min(len(pac), 4)))
+            continue
         if k[0] == "block":            # small shells all over the screen
             shells(4, 4, 8, FX_COLS)
         elif k[0] == "cross":          # a green fountain from the proposal's threshold mark
@@ -500,7 +634,7 @@ def plan_fx(kinds, st, W, H, seed):
             shells(12, 7, 16, FX_COLS + ["white"], flash=True)
         elif k[0] == "superblock":     # the finale
             shells(16, 6, 18, FX_COLS + ["white"], flash=True)
-    return dict(frames=frames, bursts=bursts)
+    return dict(frames=frames, bursts=bursts, snake=snake, pac=pac)
 
 
 def burst_points(b, q, f, H):
@@ -516,7 +650,7 @@ def burst_points(b, q, f, H):
                     pts.append((b["r0"] - b["v"] * math.sin(a) * t + b["g"] * t * t,
                                 b["c0"] + 2.0 * b["v"] * math.cos(a) * t, ch, col, min(4, int(t * 5))))
         return pts
-    launch = 0.3
+    launch = 0.0 if b.get("pop") else 0.3   # a pop bursts in place, no rocket
     if q < launch:                      # the rocket climbs from the bottom with a short trail
         r = (H - 1) - ((H - 1) - b["r0"]) * (q / launch)
         return [(r, b["c0"], "^", "white", 0), (r + 1, b["c0"], "|", b["cols"][0], 1), (r + 2, b["c0"], "·", b["cols"][0], 3)]
@@ -584,6 +718,9 @@ def fx_label(kinds, st, snap):
     if "superblock" in ks:
         who = st.sb_miner[1] if (st.sb_miner and st.sb_miner[0] == ks["superblock"][1]) else ""
         return "★ SUPERBLOCK %s MINED ★%s" % (num(ks["superblock"][1]), ("  by " + who) if who and who != "?" else "")
+    if "c2pool" in ks:
+        who = st.miners.get(ks["c2pool"][1], "")
+        return "★ c2pool MINED BLOCK %s ★%s" % (num(ks["c2pool"][1]), ("  " + who) if who and who != "?" else "")
     if "selected" in ks:
         return "★ %s PASSED THE THRESHOLD ★" % nm(ks["selected"][1])
     if "trigger" in ks:
@@ -593,6 +730,9 @@ def fx_label(kinds, st, snap):
     crosses = [k[1] for k in kinds if k[0] == "cross"]
     if crosses:
         return "✓ %s passed the threshold%s" % (nm(crosses[0]), " (+%d more)" % (len(crosses) - 1) if len(crosses) > 1 else "")
+    if "novote" in ks:
+        n = sum(1 for k in kinds if k[0] == "novote")
+        return "✗ NO vote on %s%s" % (nm(ks["novote"][1]), (" (+%d more)" % (n - 1)) if n > 1 else "")
     if "show" in ks:
         return "✦ FIREWORKS ✦"
     who = st.blk_miner[1] if (st.blk_miner and st.blk_miner[0] == snap["h"]) else ""
@@ -604,9 +744,10 @@ def demo_queue(kind, st, snap):
     sel = next((r["hash"] for r in rows if st.highlight and r["hash"].startswith(st.highlight)), None)
     near = next((r["hash"] for r in rows if r["status"].startswith("short")), rows[0]["hash"] if rows else "")
     trig = snap["trigs"][0]["hash"] if snap["trigs"] else "0" * 8
-    one = {"trigger": [("trigger", trig)], "show": [("show", 0)], "block": [("block", snap["h"])], "cross": [("cross", near)], "selected": [("selected", sel or near)],
+    one = {"c2pool": [("c2pool", st.blk_miner[0] if st.blk_miner else snap["h"])], "novote": [("novote", sel or near)],
+           "trigger": [("trigger", trig)], "show": [("show", 0)], "block": [("block", snap["h"])], "cross": [("cross", near)], "selected": [("selected", sel or near)],
            "deadline": [("deadline", snap["sb"])], "superblock": [("superblock", snap["sb"] - snap["cycle"])]}
-    order = {"all": ["block", "cross", "selected", "deadline", "superblock"],
+    order = {"all": ["block", "novote", "cross", "selected", "deadline", "superblock", "c2pool"],
              "sizes": ["block", "cross", "selected"]}.get(kind, [kind])
     return [one[k] for k in order]
 
@@ -654,7 +795,8 @@ def poll(rpc, st):
     fx = []
     if st.last is not None:
         if st.last["h"] != h:
-            fx.append(("block", h))
+            mine = [x for x in range(max(st.last["h"] + 1, h - 5), h + 1) if "c2pool" in block_miner(rpc, st, x).lower()]
+            fx.append(("c2pool", mine[-1]) if mine else ("block", h))
         if st.last.get("sb") == sb and st.last["h"] < win <= h:
             fx.append(("deadline", sb))
         if st.last.get("sb") != sb:
@@ -758,6 +900,8 @@ def poll(rpc, st):
                     parts.append("%+d%s" % (dv, tag))
             if p0[3] < thr <= r["abs"]:
                 fx.append(("selected" if (st.highlight and r["hash"].startswith(st.highlight)) else "cross", r["hash"]))
+            if r["no"] > p0[1]:
+                fx.append(("novote", r["hash"]))
             if parts:
                 st.pulse[r["hash"]] = now
                 st.events.append((now, "%s  %s  → absY %d" % (" ".join(parts), r["name"], r["abs"]), r["hash"]))
@@ -1021,6 +1165,9 @@ def render(st, snap, args, paint, err=""):
     if st.anim is not None and st.fx_kinds:
         if st.fx_plan is None:
             st.fx_plan = plan_fx(st.fx_kinds, st, W, len(out), repr(st.fx_kinds))
+        if paint.on:
+            out = snake_fx(out, st.fx_plan, st.anim, W, st.fx_256)
+            out = pacman_fx(out, st.fx_plan, st.anim, W, st.fx_256)
         out = overlay(out, st.fx_plan, st.anim, paint, W, st.fx_256)
         if paint.on:
             out = flash(out, st.fx_plan, st.anim, st.fx_kinds, W, st.fx_256)
