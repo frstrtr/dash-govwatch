@@ -3,7 +3,7 @@
 
 Read-only. It only runs dash-cli queries: getblockcount, getblockhash,
 getblockheader, getblock, getrawtransaction (coinbase of new blocks),
-getgovernanceinfo, gobject count / list / getcurrentvotes.
+getgovernanceinfo, gobject count / list / getcurrentvotes, masternode count.
 It never votes and never writes to the node. Python standard library only.
 
   python3 govwatch.py                 live view, refresh every 30 s, Ctrl-C quits
@@ -18,7 +18,10 @@ Times are UTC; --utc-offset H adds a local clock next to it.
 Keys
   Up / Down (k / j)   select another proposal; the table scrolls with the selection
   PgUp / PgDn         a page at a time;  Home / End: the first / last proposal
-  Esc                 back to the --highlight proposal and the top of the table
+  Enter or Space      everything about the selected proposal: payments, votes by node type,
+                      results per period, the absY history and its latest votes;
+                      Up / Down go to the next one, Enter or Space again returns to the list
+  Esc                 back to the list, then to the --highlight proposal and the top of the table
   f                   fire a show
 
 Columns
@@ -346,6 +349,8 @@ class State:
         self.tempo = {}       # hash -> (y1, n1, y6, n6, last_vote_time)
         self.tempo_tot = None
         self.trend = {}       # hash -> absY rebuilt from vote times over the last TREND_H hours
+        self.votes = {}       # hash -> every current funding vote, oldest first: (time, outcome, weight, voter, vote hash)
+        self.nodes = None     # enabled (masternodes, evonodes)
         self.recent = []      # (time, hash, outcome, weight) of the newest votes, newest first
         self.tempo_at = 0.0
         self.bt = TARGET_SPACING      # average block time over the last 48 blocks
@@ -373,6 +378,7 @@ class State:
         self.top = 0          # first row of that window
         self.page = 10        # rows in it at the last render
         self.keys = False     # the arrow keys work here (shown as a hint)
+        self.detail = False   # Enter or Space opened the selected proposal in place of the table
         self.fx_256 = False   # 256-colour fireworks on a terminal; the stream feed keeps the basic colours
         self.prev_status = {}
 
@@ -387,6 +393,15 @@ def hms(ts, off):
 
 def dur(sec):
     return "%.1f h" % (sec / 3600.0) if sec >= 3600 else "%d min" % max(0, sec // 60)
+
+
+def ago(sec):
+    return "%d days" % round(sec / 86400.0) if sec >= 172800 else dur(sec)
+
+
+def clean(s):
+    """Text from a proposal, without control characters that a terminal would act on."""
+    return "".join(ch for ch in str(s) if ch.isprintable())
 
 
 def signed(n):
@@ -898,9 +913,10 @@ def poll(rpc, st):
             d = json.loads(p.get("DataString", "{}"))
         except ValueError:
             d = {}
-        rows.append(dict(hash=hh, name=str(d.get("name", hh[:12])),
+        rows.append(dict(hash=hh, name=clean(d.get("name", hh[:12])), url=clean(d.get("url", "")),
+                         created=int(p.get("CreationTime", 0) or 0), collateral=clean(p.get("CollateralHash", "")),
                          amount=float(d.get("payment_amount", 0) or 0),
-                         addr=str(d.get("payment_address", "")),
+                         addr=clean(d.get("payment_address", "")),
                          start=int(d.get("start_epoch", 0) or 0), end=int(d.get("end_epoch", 0) or 0),
                          abs=int(p.get("AbsoluteYesCount", 0)), yes=int(p.get("YesCount", 0)),
                          no=int(p.get("NoCount", 0)), ab=int(p.get("AbstainCount", 0))))
@@ -1020,6 +1036,11 @@ def scan_tempo(rpc, st, rows):
     ty1 = tn1 = ty6 = tn6 = c1 = c6 = 0
     recent = []
     rate = [0] * RATE_BUCKETS
+    try:
+        mc = rpc("masternode", "count")["detailed"]
+        st.nodes = (int(mc["regular"]["enabled"]), int(mc["evo"]["enabled"]))
+    except (RuntimeError, subprocess.TimeoutExpired, KeyError, TypeError, ValueError):
+        pass                                             # an older node: no turnout in the details
     for r in rows:
         try:
             votes = rpc("gobject", "getcurrentvotes", r["hash"]) or {}
@@ -1028,6 +1049,7 @@ def scan_tempo(rpc, st, rows):
         y1 = n1 = y6 = n6 = 0
         last = 0
         signed_votes = []
+        full = []
         for vk, v in votes.items():
             f = str(v).split(":")
             if len(f) < 5 or f[3] != "funding":
@@ -1038,6 +1060,7 @@ def scan_tempo(rpc, st, rows):
             except ValueError:
                 continue
             last = max(last, t)
+            full.append((t, f[2], w, f[0], vk))
             if now - t <= 86400:
                 recent.append((t, r["hash"], f[2], w, vk))
             b = int((now - t) // RATE_BUCKET_S)
@@ -1055,6 +1078,7 @@ def scan_tempo(rpc, st, rows):
                 y6 += w if f[2] == "yes" else 0
                 n6 += w if f[2] == "no" else 0
         st.tempo[r["hash"]] = (y1, n1, y6, n6, last)
+        st.votes[r["hash"]] = sorted(full)
         ends = [now - TREND_H * 3600 * (1 - k / float(TREND_N - 1)) for k in range(TREND_N)]
         st.trend[r["hash"]] = [sum(w for t, w in signed_votes if t <= e) for e in ends]
         ty1 += y1
@@ -1078,7 +1102,8 @@ def is_marked(st, h):
 KEY_SEQ = {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down", b"[5~": "pgup", b"[6~": "pgdn",
            b"[H": "home", b"OH": "home", b"[1~": "home", b"[7~": "home",
            b"[F": "end", b"OF": "end", b"[4~": "end", b"[8~": "end"}
-KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"F": "fire"}
+KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"F": "fire",
+           b"\r": "open", b"\n": "open", b" ": "open"}
 ESC_SEQ = re.compile(rb"\x1b(\[[0-9;]*[@-~]|O[@-~])")
 
 
@@ -1106,6 +1131,14 @@ def split_keys(buf, final=False):
 
 def move_selection(st, rows, key):
     """Apply one navigation key to the selection. True when it changed something."""
+    if key == "open":
+        if not st.detail and rows and not any(st.highlight and r["hash"].startswith(st.highlight) for r in rows):
+            st.highlight, st.nav = rows[min(st.top, len(rows) - 1)]["hash"], True      # nothing selected: the first row
+        st.detail = bool(rows) and not st.detail
+        return True
+    if key == "esc" and st.detail:
+        st.detail = False
+        return True
     if key == "esc":
         changed = st.nav
         st.highlight, st.nav, st.top = st.home, False, 0
@@ -1138,6 +1171,235 @@ def visible_rows(st, rows, n):
         st.top = min(sel, max(st.top, sel - n + 1))
     st.top = max(0, min(st.top, len(rows) - n))
     return rows[st.top:st.top + n]
+
+
+PERIODS = (("1 h", 3600), ("6 h", 21600), ("24 h", 86400), ("3 d", 259200), ("7 d", 604800), ("30 d", 2592000))
+STATUS_TEXT = {"FUND": "above the threshold, fits the budget", "nobudget": "above the threshold, the budget is used up",
+               "later": "its payments start after the next superblock", "ended": "its payment window is over",
+               "IN-TRIG": "in the leading superblock trigger", "not-in-T": "above the threshold, not in the leading trigger"}
+
+
+def vote_sum(votes, outcome, since=0):
+    return sum(w for t, o, w, _, _ in votes if o == outcome and t >= since)
+
+
+def absy_series(votes, t0, t1, n):
+    """absY at the ends of n equal steps from t0 to t1, rebuilt from the times of the current votes."""
+    out, k, total = [], 0, 0
+    for i in range(n):
+        end = t0 + (t1 - t0) * (i + 1) / float(n)
+        while k < len(votes) and (votes[k][0] <= end or i == n - 1):
+            total += {"yes": votes[k][2], "no": -votes[k][2]}.get(votes[k][1], 0)
+            k += 1
+        out.append(total)
+    return out
+
+
+def absy_chart(vals, thr, rows):
+    """Area chart around a zero line: (level, threshold here?, cells) per screen row; level 1 stands on zero."""
+    hi, lo = float(max(vals + [thr, 1])), min(vals + [0])
+    down = max(1, min(rows - 2, int(round(rows * -lo / (hi - lo))))) if lo < 0 else 0
+    step = max(hi / (rows - down), -lo / float(down) if down else 0)
+    out = []
+    for level in range(rows - down, -down, -1):
+        at_thr = (level - 1) * step < thr <= level * step + 1e-9
+        cells = ""
+        for v in vals:
+            f = v / step - (level - 1) if level > 0 else level - v / step      # how much of this cell is filled
+            if level > 0:
+                ch = SPARK[min(7, int(f * 8))] if f > 0 else " "
+            else:
+                ch = "█" if f >= 0.75 else ("▀" if f > 0 else " ")
+            cells += "─" if ch == " " and at_thr else ch
+        out.append((level, at_thr, cells))
+    return out
+
+
+def details(st, snap, r, args, paint, W, room, base):
+    """The selected proposal in full, in place of the table: exactly `room` lines, the first one at screen row `base`."""
+    now, thr, off, bt = snap["now"], snap["thr"], args.utc_offset, st.bt_day
+    epic = paint.on and st.fx_256
+    mark = (EPIC["name"],) if epic else ("magenta", "b")
+    fill, track = ((EPIC["fill"],), (EPIC["track"],)) if epic else (("magenta", "b"), ("magenta",))
+    day = lambda t: time.strftime("%Y-%m-%d", time.gmtime(t + off * 3600))
+    stamp = lambda t: time.strftime("%m-%d %H:%M", time.gmtime(t + off * 3600))
+    zone = "UTC%+g" % off if off else "UTC"
+    votes = st.votes.get(r["hash"])
+    s, need = r["status"], max(0, thr - r["abs"])
+    good = s in ("FUND", "IN-TRIG")
+
+    # title and the bar to the threshold
+    title = "▶ %d of %d  %s" % (snap["rows"].index(r) + 1, len(snap["rows"]), r["name"])
+    hints = ("↑/↓ other proposals, Enter or Space back to the list", "Enter or Space: back", "Enter: back", "")
+    free = W - 1 - len(title) - 3 - len(s) - 3
+    head = [paint(title, *mark) + "   " + paint(s, "green" if good else "yellow", "b")
+            + "   " + paint(next(x for x in hints if len(x) <= max(0, free)), "dim")]
+    left = "absY %d of %d " % (r["abs"], thr)
+    if need:
+        tail = " %d%%   %d short: %d evonode or %d masternode votes" % (100 * r["abs"] // thr, need, (need + 3) // 4, need)
+    else:
+        tail = " %d%%   %d above" % (100 * r["abs"] // thr, r["abs"] - thr)
+    if s in STATUS_TEXT:
+        tail += "   " + STATUS_TEXT[s]
+    bw = max(10, min(90, W - 1 - len(left) - len(tail) - 2))
+    scale = max(thr * 1.3, float(r["abs"]))
+    cells = bar(r["abs"] * (1.0 if st.anim is None else ease(st.anim)), thr, scale, bw)
+    head.append(paint(left, "b") + "▕" + runs(cells, [fill if c == "▓" else (("b",) if c == "┃" else track) for c in cells], paint)
+                + "▏" + paint(tail, "green" if not need else "yellow"))
+    st.rowpos[r["hash"]] = (base + 1, len(left) + 1 + min(bw - 1, int(round(thr / scale * bw))))      # where its show starts
+
+    # what it asks for
+    n, k = r["npay"], r["kpay"]
+    asks = "%s DASH" % num(r["amount"], 2)
+    if n > 1:
+        asks += " × %d payments = %s DASH" % (n, num(r["amount"] * n, 2))
+    if s == "ended" or not n:
+        turn = "no payment left"
+    elif not k:
+        turn = "the first payment comes after the next superblock"
+    else:
+        turn = "payment %d of %d falls on the next superblock" % (k, n)
+    info = [("url", r["url"] or "-"), ("asks", asks),
+            ("window", "%s to %s, %s" % (day(r["start"]), day(r["end"]), turn)),
+            ("submitted", "%s %s, %s ago" % (day(r["created"]) + time.strftime(" %H:%M", time.gmtime(r["created"] + off * 3600)), zone,
+                                             ago(now - r["created"])) if r["created"] else "-"),
+            ("pays to", r["addr"]), ("hash", r["hash"]), ("collateral", r["collateral"])]
+    info = [paint("  %-11s" % key, "dim") + val for key, val in info]
+
+    if votes is None:
+        body = head + [""] + info + ["", paint("  votes not scanned yet", "dim")]
+        return (body + [""] * room)[:room]
+
+    # votes by node type, and what came in per period
+    def node_row(label, evo, enabled):
+        c = [sum(1 for v in votes if v[1] == o and (v[2] >= 4) == evo) for o in ("yes", "no", "abstain")]
+        seen = "%d" % sum(c)
+        if enabled:
+            seen += " of %s enabled, %d%%" % (num(enabled), min(100, round(100.0 * sum(c) / enabled)))
+        return "  %-13s %6d %6d %8d   %s" % ((label,) + tuple(c) + (seen,))
+    reg, evo = st.nodes or (0, 0)
+    cast = r["yes"] + r["no"]
+    table = [paint("  %-13s %6s %6s %8s   %s" % ("VOTES", "yes", "no", "abstain", "voted"), "b"),
+             node_row("evonode x4", True, evo), node_row("masternode", False, reg),
+             "  %-13s %6d %6d %8d   %s" % ("weighted", r["yes"], r["no"], r["ab"],
+                                          "%d%% of yes and no is yes" % (100 * r["yes"] // cast) if cast else "")]
+    cols = [(nm, vote_sum(votes, "yes", now - sec), vote_sum(votes, "no", now - sec)) for nm, sec in PERIODS]
+    cols.append(("all", vote_sum(votes, "yes"), vote_sum(votes, "no")))
+    line = lambda label, vals: "  %-11s" % label + "".join("%6s" % v for v in vals)
+    gain = [paint(line("CAST IN", [c[0] for c in cols]), "b"),
+            paint(line("yes", [c[1] or "·" for c in cols]), "green"), paint(line("no", [c[2] or "·" for c in cols]), "red"),
+            line("absY", [signed(c[1] - c[2]) for c in cols])]
+    if W >= 128:
+        table = [a + " " * max(2, 70 - len(plain(a))) + b for a, b in zip(table, gain)]
+    else:
+        table = table + [""] + gain
+
+    # the pace and where it leads
+    born = min([r["created"] or now] + [v[0] for v in votes[:1]])
+    facts = []
+    if votes:
+        days = {}
+        for t, o, w, _, _ in votes:
+            days[day(t)] = days.get(day(t), 0) + {"yes": w, "no": -w}.get(o, 0)
+        best = max(days, key=lambda d: (days[d], d))
+        if days[best] > 0:
+            facts.append("best day %s: %+d" % (best[5:], days[best]))
+        for o in ("yes", "no"):
+            t = max([v[0] for v in votes if v[1] == o] or [0])
+            facts.append("last %s %s" % (o, stamp(t)) if t else "no %s votes" % o)
+    span = min(7 * 86400.0, now - born)
+    pace = []
+    if votes and span >= 86400:
+        per_day = (vote_sum(votes, "yes", now - span) - vote_sum(votes, "no", now - span)) / (span / 86400)
+        facts.insert(0, "pace %+.1f absY a day over the last %d days" % (per_day, round(span / 86400)) if span >= 172800
+                     else "pace %+.1f absY a day since it was submitted" % per_day)
+        cut = snap["win"] if snap["win"] > snap["h"] else snap["win"] + snap["cycle"]       # the next cutoff that can still count
+        if s != "ended" and n and (cut == snap["win"] or k < n):
+            t = now + (cut - snap["h"]) * bt
+            then = int(round(r["abs"] + per_day * (t - now) / 86400))
+            if need and then >= thr:
+                txt = "it reaches the threshold in about %s, before" % ago(need / per_day * 86400)
+            elif need or then < thr:
+                txt = "absY is about %d, %d short, at" % (then, thr - then)
+            else:
+                txt = "it is still above the threshold at"
+            pace = [paint("  at this pace %s the next trigger cutoff (block %s, ~%s)" % (txt, num(cut), stamp(t)),
+                          "green" if then >= thr else "yellow")]
+    facts = ["  " + " · ".join(facts)] + pace if facts else []
+
+    # fit: drop the least important parts first, then let the chart and the vote list grow
+    per_line = max(1, (W - 1) // 56)
+    show_chart = len(votes) > 1
+    show_list = bool(votes)
+    size = lambda: len(head) + 1 + len(info) + 1 + len(table) + len(facts) + (7 if show_chart else 0) + (4 if show_list else 0)
+    if size() > room:
+        info = info[:5]
+    if size() > room:
+        show_list = False
+    if size() > room:
+        info = info[:3]
+    if size() > room:
+        show_chart = False
+    extra = max(0, room - size())
+    lines = -(-len(votes) // per_line) if show_list else 0       # what the whole list would need
+    if show_chart:
+        tall = min(extra, 5)
+        tall += min(max(0, extra - tall - max(0, lines - 2)), 6)
+        extra -= tall
+    body = head + [""] + info + [""] + table + facts
+    if show_chart:
+        cw = max(10, W - 10)
+        vals = absy_series(votes, born, now, cw)
+        body += ["", paint("ABSY SINCE IT WAS SUBMITTED", "b") + paint("  (rebuilt from the times of the current votes; line = threshold %d)" % thr, "dim")]
+        thr_s = (EPIC["thr"],) if epic else ("yellow",)
+        for level, at_thr, cells in absy_chart(vals, thr, 4 + tall):
+            label = str(thr) if at_thr else ("0" if level == 1 else "")
+            body.append(paint("%6s │" % label, "dim")
+                        + runs(cells, [thr_s if c == "─" else (fill if level > 0 else ("red",)) for c in cells], paint))
+        fmt = "%m-%d" if now - born >= 3 * 86400 else "%d %H:%M"
+        ticks = max(1, cw // 16)
+        axis = "".join(("└" + time.strftime(fmt, time.gmtime(born + (now - born) * i / float(ticks) + off * 3600))).ljust(cw // ticks)
+                       for i in range(ticks))
+        body.append(paint(" " * 7 + axis, "dim"))
+    if show_list:
+        body += ["", paint("LATEST VOTES ON IT", "b") + paint("  (newest first; time signed in the vote, %s)" % zone, "dim")]
+        left_over = max(1, room - len(body))
+        pick = votes[::-1][:left_over * per_line]
+        tall = -(-len(pick) // per_line)
+        for i in range(tall):
+            line = ""
+            for t, o, w, voter, vk in pick[i::tall]:
+                new = now - st.seen.get(vk, 0.0) < FRESH_S
+                txid, _, idx = voter.partition("-")
+                cell = "%s %s  %s %-13s %s" % ("●" if new else " ", stamp(t),
+                                               paint("%-7s" % clean(o), *(("green",) if o == "yes" else (("red",) if o == "no" else ("dim",)))),
+                                               "evonode x4" if w >= 4 else "masternode", clean(txid)[:12] + "…-" + clean(idx))
+                cell = paint(plain(cell), "b", "yellow") if new else cell
+                line += " " + cell + " " * max(0, 55 - len(plain(cell)))
+            body.append(line.rstrip())
+    return (body + [""] * room)[:room]
+
+
+def footer(st, snap, args, paint, W):
+    return clip_ansi(paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
+                           % (hms(snap["now"], args.utc_offset), zmq_status(st), args.interval, args.tempo_every,
+                              "" if getattr(args, "frames", False) else " · Ctrl-C quits"), "dim"), W - 1)
+
+
+def finish(st, snap, args, paint, out, W, H):
+    """Fit the lines to the screen, add the footer and play the running animation over them."""
+    out = [clip_ansi(l, W - 1) for l in out[:max(1, H - 1)]]
+    out.append(footer(st, snap, args, paint, W))
+    if st.anim is not None and st.fx_kinds:
+        if st.fx_plan is None:
+            st.fx_plan = plan_fx(st.fx_kinds, st, W, len(out), repr(st.fx_kinds))
+        if paint.on:
+            out = snake_fx(out, st.fx_plan, st.anim, W, st.fx_256)
+            out = pacman_fx(out, st.fx_plan, st.anim, W, st.fx_256)
+        out = overlay(out, st.fx_plan, st.anim, paint, W, st.fx_256)
+        if paint.on:
+            out = flash(out, st.fx_plan, st.anim, st.fx_kinds, W, st.fx_256)
+    return out
 
 
 def render(st, snap, args, paint, err=""):
@@ -1184,6 +1446,14 @@ def render(st, snap, args, paint, err=""):
     if H >= 30 and W >= 100:
         out.extend(panel(st, snap, args, paint, W, lw, ls, bt, off))
     out.append(banner(st.fx_label or "◆ NEW BLOCK %s ◆" % num(h), st.anim, W, paint) if st.anim is not None else "")
+
+    if st.detail:
+        sel = next((r for r in snap["rows"] if st.highlight and r["hash"].startswith(st.highlight)), None)
+        if sel is not None:
+            st.rowpos.clear()
+            out.extend(details(st, snap, sel, args, paint, W, max(1, H - 1 - len(out)), len(out)))
+            return finish(st, snap, args, paint, out, W, H)
+        st.detail = False       # it is gone from the node's list: back to the table
 
     name_w, tempo_cols, poll_col, spark_w = layout(W)
     fixed = 4 + name_w + (48 if poll_col else 42) + (18 if tempo_cols else 0) + 11
@@ -1287,7 +1557,7 @@ def render(st, snap, args, paint, err=""):
         first = st.top if st.nav else 0
         above, below = first, len(rows) - len(shown) - first
         more = " · ".join(x for x in ("▲ %d more above" % above if above > 0 else "", "▼ %d more below" % below if below > 0 else "") if x)
-        hint = "↑/↓ select, PgUp/PgDn page" + (", Esc back" if st.nav else "") if st.keys else "use --rows or a taller terminal"
+        hint = "↑/↓ select, Enter details, PgUp/PgDn page" + (", Esc back" if st.nav else "") if st.keys else "use --rows or a taller terminal"
         hint = "" if getattr(args, "frames", False) else "   (" + hint + ")"     # viewers of a stream can't do either
         out.append(paint(trunc("    " + more + hint, W - 1), "dim"))
 
@@ -1323,20 +1593,7 @@ def render(st, snap, args, paint, err=""):
         elif age >= RECENT_S:
             vl = paint(plain(vl), "dim")
         out.append(" " + vl)
-    out = [clip_ansi(l, W - 1) for l in out[:max(1, H - 1)]]
-    out.append(clip_ansi(paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
-                     % (hms(now, off), zmq_status(st), args.interval, args.tempo_every,
-                        "" if getattr(args, "frames", False) else " · Ctrl-C quits"), "dim"), W - 1))
-    if st.anim is not None and st.fx_kinds:
-        if st.fx_plan is None:
-            st.fx_plan = plan_fx(st.fx_kinds, st, W, len(out), repr(st.fx_kinds))
-        if paint.on:
-            out = snake_fx(out, st.fx_plan, st.anim, W, st.fx_256)
-            out = pacman_fx(out, st.fx_plan, st.anim, W, st.fx_256)
-        out = overlay(out, st.fx_plan, st.anim, paint, W, st.fx_256)
-        if paint.on:
-            out = flash(out, st.fx_plan, st.anim, st.fx_kinds, W, st.fx_256)
-    return out
+    return finish(st, snap, args, paint, out, W, H)
 
 
 def panel(st, snap, args, paint, W, lw, ls, bt, off):
@@ -1458,7 +1715,7 @@ def main():
     st.fx_256 = sys.stdout.isatty() and not args.frames
     st.ascii_tags = bool(getattr(args, "frames", False))
     keyed = threading.Event()
-    if tty and sys.stdin.isatty():  # arrow keys move the selection, f fires a show
+    if tty and sys.stdin.isatty():  # arrow keys move the selection, Enter opens it, f fires a show
         import termios
         import tty as ttymode
         fd = sys.stdin.fileno()
