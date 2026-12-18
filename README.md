@@ -7,8 +7,12 @@ masternode / evonode votes.
 
 ![govwatch](docs/screenshot.png)
 
+[![A block mined by c2pool: the snake eats c2pool, then the view comes back with fireworks](docs/demo-c2pool.gif)](docs/demo.mp4)
+
+▶ [Full demo video, 40 s with music](docs/demo.mp4): every animation in turn, recorded from the stream renderer on a live mainnet node.
+
 - **Read-only.** It only runs `dash-cli` queries (`getblockcount`, `getblockhash`,
-  `getblockheader`, `getgovernanceinfo`, `getzmqnotifications`,
+  `getblockheader`, `getblock`, `getrawtransaction`, `getgovernanceinfo`, `getzmqnotifications`,
   `gobject count / list / getcurrentvotes`) and listens to the node's ZMQ
   notifications when they are set up. It never votes and never writes to the node.
 - **Real time.** With ZMQ, a new block, vote or governance object refreshes the
@@ -31,6 +35,39 @@ python3 govwatch.py --csv gov.csv                      # also append every refre
 ```
 
 Times are UTC. `--utc-offset H` adds a local clock next to UTC.
+
+The header also shows who mined the newest block and the last superblock, read
+from the readable part of the coinbase script (for example `/P2Pool-DASH/c2pool/`);
+the superblock miner stays on screen until the next superblock.
+
+## Live animations
+
+Each event plays a short full-screen animation over the view (on a terminal, in
+256 colours; the stream feed uses the basic colours):
+
+| Event | Animation |
+|---|---|
+| new block | small fireworks and a banner with the block's miner |
+| block mined by c2pool | the longest show: the view dims, a snake eats the letters c 2 p o o l across the screen, then the view comes back cell by cell with fireworks |
+| new No vote | a pac-man eats that proposal's row and a ghost puts it back |
+| proposal crosses the threshold or enters the trigger, new trigger | big fireworks; fountains rise from the proposal's bar |
+| the `--highlight` proposal crosses | the biggest, flashing show |
+| voting deadline (trigger window opens) | crackling fireworks and a full-screen strobe |
+| superblock mined | the finale: flashing fireworks, strobe, and the superblock miner |
+
+| No vote | Superblock |
+|---|---|
+| ![pac-man on a No vote](docs/demo-novote.gif) | ![superblock](docs/screenshot-superblock.png) |
+
+```sh
+python3 govwatch.py --demo-anim                        # a small, a big and the biggest show at start
+python3 govwatch.py --demo-fx all --demo-novote DCG    # every animation once; the pac-man runs on the DCG proposal
+python3 govwatch.py --no-anim                          # no animations
+```
+
+While it runs, `f` fires a show on demand. The view follows terminal resizes at
+once; on narrow terminals the trend column goes first, then poll and 1h/6h, then
+the big digits.
 
 ## Real-time updates (ZMQ)
 
