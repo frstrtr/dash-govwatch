@@ -8,11 +8,11 @@
 
 Pulse waves, arpeggios, square and triangle basses and noise drums: the sound of the home
 computers and consoles of the 1980s. The tunes are composed for this project (MIT, like the
-rest of the repo), except four classics in the public domain, in arrangements of ours: The Liberty
+rest of the repo), except five classics in the public domain, in arrangements of ours: The Liberty
 Bell by John Philip Sousa (1893), In the Hall of the Mountain King by Edvard Grieg (1875), the
-Toccata and Fugue in D minor, BWV 565, by Johann Sebastian Bach and the Gnossienne No. 1 by Erik
-Satie (1890). Three of them also growl: overdriven bass, crushed drums. Every tune loops without a
-gap.
+Toccata and Fugue in D minor, BWV 565, by Johann Sebastian Bach, the Gnossienne No. 1 by Erik Satie
+(1890) and The Four Seasons by Antonio Vivaldi (1725). The "machine" versions, the toccata and the
+Gnossienne growl: overdriven bass, crushed drums. Every tune loops without a gap.
 """
 import functools
 import math
@@ -180,7 +180,7 @@ def render_theme():
 # comp: "arp" = held 50 Hz arpeggio, "broken" = plucked chord tones, "pah" = off-beat stabs,
 #       "organ" = held chord, "drone" = the root as a low growl.
 # drums: one bar for kick, snare and hat; a line shorter than the bar has longer steps.
-# A part may have its own bpm, comp, duty and echo; gate < 1 makes the short notes staccato.
+# A part may have its own bpm, beat, bar, comp and lead_vol; gate < 1 makes the short notes staccato.
 
 MARCH_A = """
 B4.2 B4.1 B4.1 A#4.1 B4.1 | G5.2 D5.1 D5.2 B4.1 | C5.2 C5.1 C5.2 D5.1 | E5.5 D5.1 |
@@ -266,6 +266,119 @@ def satie(theme, drums, **more):
     lead, chords = SATIE[theme]
     return dict(dict(lead=lead, chords=chords, drums=drums, bass=((0, 5), (None, 1), (0, 2), (None, 2), (0, 4), (0, 2))), **more)
 
+
+def run(notes, ln=1):
+    """A run of equally long notes: run("C5 D5") = "C5.1 D5.1"."""
+    return " ".join("%s.%d" % (n, ln) for n in notes.split())
+
+
+def bars(*texts):
+    return " | ".join(texts)
+
+
+# The Four Seasons: the opening of each concerto, and the slow movement of Winter
+SPRING_1 = "G#5.2 G#5.2 G#5.2 F#5.1 E5.1 B5.6 B5.1 A5.1 |" * 2 + "G#5.2 A5.1 B5.1 A5.2 G#5.2 F#5.2 D#5.2 B4.2 E5.2"
+SPRING_2 = "B5.2 A5.1 G#5.1 A5.2 B5.2 C#6.2 B5.4 E5.2"
+SPRING_BASS = run("E2 E3 " * 4, 2)
+AUTUMN_1 = "A5.2 A5.2 A5.2 Bb5.2 A5.4 A5.2 Bb5.2 |" * 2 + "A5.2 G5.1 A5.1 Bb5.2 A5.2 G5.4 r.4"
+AUTUMN_2 = run("A5 A5 A5 Bb5 " * 2, 2)
+WIND = {n: run(" ".join([n + "5", n + "6", n + "6"] + rest) + " ") for n, rest in (
+    ("C", ["G5", "G5", "Eb5", "Eb5", "C5"]), ("Eb", ["C6", "C6", "G5", "G5", "Eb5"]), ("G", ["Eb6", "Eb6", "C6", "C6", "G5"]))}
+STAMP = "%s.2 %s.1 %s.1 %s.1 %s.1 %s.1 %s.1 %s.2 %s.2 %s.2 %s.2"
+
+VIVALDI = {
+    "spring": dict(
+        lead=SPRING_1, chords="E | E | E/B", bass=bars(SPRING_BASS, SPRING_BASS, run("E2 E3 A2 A#2 B2 B2 B1 B2", 2))),
+    "spring 2": dict(
+        lead=bars(SPRING_2, SPRING_2, "C#6.2 B5.4 A5.2 G#5.2 F#5.1 E5.1 F#5.4"),
+        chords="E | E | E/B", bass=bars(SPRING_BASS, SPRING_BASS, "E3.4 E3.2 B2.2 E3.2 E2.2 B2.2 B1.2")),
+    "spring 3": dict(
+        lead=bars("E5.4 r.2 E5.2 B5.2 A5.1 G#5.1 A5.2 B5.2", "C#6.2 B5.4 E5.2 B5.2 A5.1 G#5.1 A5.2 B5.2",
+                  "C#6.2 B5.4 E5.2 C#6.2 B5.4 A5.2", "G#5.2 F#5.1 E5.1 F#5.4 E5.4 r.4"),
+        chords="E | E | E | B7/E", bass=bars("E2.4 r.2 E3.2 E3.4 E3.4", SPRING_BASS, SPRING_BASS, "E3.2 E2.2 B2.2 B1.2 E2.4 r.4")),
+    # the storm: everybody in unison, then the runs
+    "summer": dict(
+        bar=12, chords=bars(*["r"] * 8),
+        lead=bars(*[run(top + (" " + low) * 11) if k < 3 else run(top + (" " + low) * 7) + " %s.2 r.2" % low
+                    for low, tops in (("G3", "G4 F4 Eb4 D4"), ("D4", "D5 C5 Bb4 A4")) for k, top in enumerate(tops.split())])),
+    "summer 2": dict(
+        bar=12, chords="r | Gm | Gm | Cm | Cm | Eb | Eb | Gm | Gm | Gm | Gm",
+        lead=bars("r.1 " + run("D5 C5 Bb4 A4 G4 F#4 E4 D4 C4 Bb3 A3"), run("G3 " * 12), run("G3 G5 F5 Eb5 D5 C5 Bb4 A4 G4 F4 Eb4 D4"),
+                  run("C4 " * 12), run("C4 Bb5 A5 G5 F5 Eb5 D5 C5 Bb4 A4 G4 F4"), run("Eb4 " * 12),
+                  run("Eb4 D6 C6 Bb5 A5 G5 F#5 E5 D5 C5 Bb4 A4"), run("G4 " * 12),
+                  run("G4 D6 C6 Bb5 A5 G5 F#5 E5 D5 C5 Bb4 A4"), run("G4 " * 12), run("D5 G4 G4 G4 " * 3)),
+        bass=bars("r.12", *[run((n + " ") * 6, 2) for n in "G2 G2 C3 C3 Eb3 Eb3 G2 G2 G2 G2".split()])),
+    "summer 3": dict(
+        bar=12, chords="D | D7 | Gm | D | D | D7 | Gm | D",
+        lead=bars("D4.1 " + run("A4 Bb4 C5 D5 E5 F#5 G5") + " A5.2 r.2", *[
+            "r.1 " + run(up) + " %s.2 r.2" % top for up, top in (
+                ("A4 Bb4 C5 D5 E5 F#5 G5", "A5"), ("Bb4 C5 D5 Eb5 F#5 G5 A5", "Bb5"), ("D5 E5 F#5 G5 A5 Bb5 C6", "D6"),
+                ("D5 E5 F#5 G5 A5 Bb5 C6", "D6"), ("A4 Bb4 C5 D5 E5 F#5 G5", "A5"), ("Bb4 C5 D5 Eb5 F#5 G5 A5", "Bb5"),
+                ("D5 E5 F#5 G5 A5 Bb5 C6", "D6"))]),
+        bass=bars(*[run(("D3 %s " % n) * 6) for n in "D4 C4 Bb3 A3 D4 C4 Bb3 A3".split()])),
+    "summer 4": dict(
+        bar=12, chords="Gm | Gm | Gm | G | Cm | A7 | Dm | Dm | A | Dm | Dm | Dm",
+        lead=bars(run("Bb5 G5 D5 Bb4 " * 3), run("D5 Bb4 G4 D4 " * 3), run("G4 D4 Bb3 G3 " * 3), run("G4 B4 " * 6), run("G4 C5 " * 6),
+                  run("G4 C#5 " * 6), run("A4 D5 " * 6), run("A4 D5 " * 6), run("A4 C#5 " * 6),
+                  run("D5 D4 E4 F4 G4 A4 B4 C#5 D5 A4 B4 C#5"), run("D5 E5 F5 G5 A5 D5 E5 F5 G5 A5 B5 C#6"), "D6.4 r.8"),
+        bass=bars(*[run("G2 " * 6, 2)] * 3 + [run(("%s2 %s3 " % (n, n)) * 6) for n in "G C A D A A".split()] + ["D3.4 r.8", "r.12", "D3.4 r.8"])),
+    "autumn": dict(
+        lead=AUTUMN_1, chords="F | F | F/C", bass="F3.2 F3.2 F3.2 C3.2 F3.4 F3.2 C3.2 |" * 2 + "F3.2 F3.2 Bb2.2 B2.2 C3.4 r.4"),
+    "autumn 2": dict(
+        lead=bars("A5.2 A5.2 A5.2 C6.2 D5.4 D5.2 D5.2", "G5.2 G5.2 G5.2 Bb5.2 C5.4 C5.2 F5.2", AUTUMN_2,
+                  "A5.2 A5.2 A5.2 Bb5.2 A5.2 G5.1 A5.1 Bb5.2 G5.2", "A5.4 r.4 " + octave(run("A5 A5 A5 Bb5", 2), -1), octave(AUTUMN_2, -1),
+                  "A4.2 G4.1 A4.1 Bb4.2 G4.2 F4.4 r.4"),
+        chords="F/Gm | C7/F | F | F | F | F | F",
+        bass=bars("F3.2 A3.2 A3.2 F3.2 G3.4 G3.2 G3.2", "G3.2 C3.2 C3.2 C3.2 F3.4 F3.2 F3.2", run("F3 F3 F3 C3 " * 2, 2),
+                  run("F3 F3 F3 C3 F3 F3 Bb2 C3", 2), "F2.4 r.4 " + run("F3 F3 F3 C3", 2), run("F3 F3 F3 C3 " * 2, 2), "F3.2 F3.2 Bb2.2 C3.2 F2.4 r.4")),
+    # frost: one voice after another, then the wind, then stamping feet
+    "winter": dict(
+        bar=32, beat=8, chords="r | r | r | Go | Eo | Fm | Bbm", lead=bars("r.32", *[run((n + " ") * 8, 4) for n in "G4 Db5 Bb5 Bb5 Ab5 Db5".split()]),
+        bass=bars(*[run((n + " ") * 8, 4) for n in "F2 F2 F2 F2 E2 F2 F2".split()])),
+    "winter 2": dict(
+        bar=32, beat=8, chords="F7 | G7 | Ao | G", lead=bars(*[run((n + " ") * 8, 4) for n in "Eb5 D5 Eb5 D5".split()]),
+        bass=bars(*[run((n + " ") * 8, 4) for n in "F2 F2 F#2 G2".split()])),
+    "wind": dict(
+        bar=32, beat=8, chords="Cm | Cm", lead=bars((WIND["C"] + " ") * 2 + run("C5 C6 Bb5 Ab5 G5 F5 Eb5 D5 " * 2), run("C5 G4 C5 Eb5 " * 4) + " C4.16"),
+        bass="C2.32 | C2.16 " + run("C3 C3 C3 C3", 4)),
+    "wind 2": dict(
+        bar=32, beat=8, chords="Cm | Cm | Cm/G | Cm",
+        lead=bars((WIND["Eb"] + " ") * 2 + run("Eb5 Eb6 D6 C6 B5 A5 G5 F5 " * 2), run("Eb5 C5 Eb5 G5 " * 4) + " Eb4.16",
+                  (WIND["G"] + " ") * 2 + run("G5 G6 F6 Eb6 D6 C6 B5 A5 " * 2), run("G5 Eb5 G5 C6 " * 4) + " C5.16"),
+        bass="C2.32 | C2.16 " + run("C3 C3 C3 C3", 4) + " | C2.16 G2.16 | C2.16 " + run("C3 C3 Bb2 Bb2", 4)),
+    "winter 3": dict(
+        bar=32, beat=8, chords="Fm/Gb | F7/Bbm | Db7/C",
+        lead=bars("F5.2 " + run("F4 " * 15, 2), run("F4 " * 16, 2), run("F4 " * 8, 2) + " E4.2 " + run("G5 " * 6) + " " + run("G5 " * 4, 2)),
+        bass=bars(run("F2 " * 8, 4), run("Eb2 " * 4 + "Db2 " * 4, 4), run("Db2 " * 4, 4) + " C2.8 r.8")),
+    "winter 4": dict(
+        bar=32, beat=8, chords="Fm/Bbm | Eb7/Ab | Db/Go | C7/Fm",
+        lead=bars(*[run((a + " ") * 4, 2) + " " + b for a, b in (
+            ("Ab5 C5", "Db5.2 " + run("Db5 " * 6) + " " + run("Db5 " * 4, 2)), ("G5 Db5", "C5.2 " + run("C5 " * 6) + " " + run("C5 " * 4, 2)),
+            ("F5 C5", "Bb4.2 " + run("Bb4 " * 6) + " " + run("Bb4 " * 4, 2)), ("E5 Bb4", "F5.8 r.8"))]),
+        bass=bars(*[run(("%s3 %s2 " % (a, a)) * 4, 2) + " " + b for a, b in (
+            ("F", "Bb2.8 r.8"), ("Eb", "Ab2.8 r.8"), ("Db", "G2.8 r.8"), ("C", "F3.4 F3.4 E3.4 E3.4"))])),
+    # rain outside the window
+    "largo": dict(
+        chords="Eb/Bb | Bb7/Eb | Bb/Cm | Bb/Ab | Bb | Bb | Eb",
+        lead="""Eb5.2 Bb5.1 Ab5.1 G5.2 F5.1 Eb5.1 F5.2 Bb4.2 r.2 Bb4.2 | Ab5.1 G5.1 F5.1 Eb5.1 D5.2 Ab5.2 Ab5.2 G5.2 r.2 G5.2 |
+        F5.2 G5.1 Ab5.1 Bb5.2 C6.1 D6.1 Eb5.2 F5.1 G5.1 Ab5.2 Bb5.1 C6.1 | D5.2 Eb5.1 F5.1 G5.2 Ab5.1 Bb5.1 C5.2 D5.1 Eb5.1 F5.2 G5.1 Eb5.1 |
+        F5.1 D5.1 C5.1 Bb4.1 G5.1 Ab5.1 Bb5.1 G5.1 F5.2 Bb4.2 r.2 D5.1 Eb5.1 | F5.1 D5.1 C5.1 Bb4.1 G5.1 Ab5.1 Bb5.1 G5.1 F5.2 Bb4.2 r.2 F5.1 Bb5.1 |
+        G5.2 F5.1 Eb5.1 D5.3 Eb5.1 Eb5.8""",
+        bass=bars(run("Eb3 " * 4 + "Bb2 " * 4, 2), run("Bb2 " * 4 + "Eb3 " * 4, 2), run("D3 " * 4 + "C3 " * 4, 2), run("Bb2 " * 4 + "Ab2 Ab2 A2 A2", 2),
+                  run("Bb2 " * 8, 2), run("Bb2 " * 8, 2), run("Eb2 Eb2 Bb2 Bb2", 2) + " Eb2.8")),
+}
+VIVALDI["summer"]["bass"] = octave(VIVALDI["summer"]["lead"], -1)
+
+
+def vivaldi(name, bpm, drums, **more):
+    return dict(VIVALDI[name], bpm=bpm, drums=drums, **more)
+
+
+DANCE = ("x.......x.......", "....x.......x...", "..x...x...x...x.")
+STORM = ("x.....x.....", "............", "x.x.x.x.x.x.")
+STORM_2 = ("x.....x.....", "....x.....x.", "x.x.x.x.x.x.")
+PISTONS = ("x..x..x..x..", "......x.....", "x.xx.xx.xx.x", "..........x.")
+FROST = ("x.......", "........", "..x...x.", "........")
 
 FUGUE_BASS = """
 r.96 | r.96 | r.48 F3.12 F#3.12 G3.12 C3.12 | Bb2.12 A2.12 Bb2.12 C3.12 D3.12 F#2.12 G2.12 A2.12 |
@@ -414,6 +527,52 @@ SONGS = {
             satie(2, MARCH, harmony=True),
             dict(chords="Fm | Fm", lead="r.16 | r.16", bass=((0, 16),), drums=STEPS),
         ]),
+    "four-seasons": dict(
+        about="The Four Seasons by Antonio Vivaldi (1725, public domain): the opening of each concerto and the Largo of Winter",
+        bpm=112, beat=4, bar=16, comp="arp", duty=0.25, lead_vol=0.14, bass_vol=0.15, bass_duty=0.25,
+        parts=[
+            vivaldi("spring", 112, DANCE, comp="pah"),
+            vivaldi("spring", 112, NO_DRUMS, comp="pah", lead_vol=0.09),
+            vivaldi("spring 2", 112, DANCE, comp="pah", harmony=True, full=True),
+            vivaldi("spring 3", 112, DANCE, comp="pah"),
+            vivaldi("summer", 156, NO_DRUMS),
+            vivaldi("summer 2", 156, STORM),
+            vivaldi("summer 3", 156, STORM_2),
+            vivaldi("summer 4", 156, STORM_2),
+            vivaldi("autumn", 112, ("x...x...x...x...", "..x...x...x...x.", "................"), comp="pah"),
+            vivaldi("autumn", 112, NO_DRUMS, comp="pah", up=-12, lead_vol=0.11),
+            vivaldi("autumn 2", 112, ("x...x...x...x...", "..x...x...x...x.", "x.x.x.x.x.x.x.x."), comp="pah"),
+            vivaldi("winter 2", 88, NO_DRUMS),
+            vivaldi("wind", 88, ("x.......", "........", "xxxxxxxx")),
+            vivaldi("winter 3", 88, ("x...x...x...x...", "................", "x.x.x.x.x.x.x.x.")),
+            vivaldi("winter 4", 88, ("x...x...x...x...", "..x...x...x...x.", "x.x.x.x.x.x.x.x.")),
+            vivaldi("winter 4", 88, ("x...x...x...x...", "..x...x...x...x.", "xxxxxxxxxxxxxxxx"), harmony=True, full=True),
+            vivaldi("largo", 60, ("................", "................", "x.x.x.x.x.x.x.x."), comp="broken"),
+        ]),
+    "four-seasons-machine": dict(
+        about="The Four Seasons by Antonio Vivaldi (1725, public domain), as a machine",
+        bpm=96, beat=4, bar=16, comp="drone", duty=0.25, lead_vol=0.14, bass_vol=0.18, bass_duty=0.5, growl=0.28,
+        kit="machine", detune=0.006, drive=1.5,
+        parts=[
+            vivaldi("spring", 92, STEPS),
+            vivaldi("spring", 92, MARCH, harmony=True, full=True),
+            vivaldi("spring 2", 92, GRIND, harmony=True, full=True),
+            vivaldi("spring 3", 92, GRIND, harmony=True, full=True),
+            vivaldi("summer", 152, ("x...........", "............", "............", "x...........")),
+            vivaldi("summer 2", 152, PISTONS),
+            vivaldi("summer 3", 152, PISTONS),
+            vivaldi("summer 4", 152, PISTONS),
+            vivaldi("autumn", 100, GRIND, harmony=True, full=True),
+            vivaldi("autumn", 100, STEPS, up=-12),
+            vivaldi("autumn 2", 100, GRIND, harmony=True, full=True),
+            vivaldi("winter", 96, FROST),
+            vivaldi("winter 2", 96, ("x...x...x...x...", "................", "x.x.x.x.x.x.x.x.", "....x.......x...")),
+            vivaldi("wind", 96, STEPS),
+            vivaldi("wind 2", 96, MARCH),
+            vivaldi("winter 3", 96, MARCH),
+            vivaldi("winter 4", 96, GRIND, harmony=True, full=True, repeat=2),
+            vivaldi("largo", 64, STEPS, comp="broken"),
+        ]),
     "silent-corridor": dict(
         about="a night patrol: low pulse, long shadows",
         bpm=126, beat=4, bar=16, comp="arp", duty=0.5, bass_vol=0.19, bass_duty=0.25,
@@ -519,13 +678,12 @@ def parse_chords(text, bar):
 
 
 def render_song(song):
-    bar = song["bar"]
     parts = []                                          # (part, pass number, first sample, samples per step, steps)
     total = 0
     for p in song["parts"]:
-        step = SR * 60 // p.get("bpm", song["bpm"]) // song["beat"]
+        step = SR * 60 // p.get("bpm", song["bpm"]) // p.get("beat", song["beat"])
         for k in range(p.get("repeat", 1)):
-            size = len(p["chords"].split("|")) * bar
+            size = len(p["chords"].split("|")) * p.get("bar", song["bar"])
             parts.append((p, k, total, step, size))
             total += size * step
     mix = [0.0] * total
@@ -533,6 +691,7 @@ def render_song(song):
     sounds = kit(song.get("kit"), rng)
     tr = song.get("transpose", 0)
     for p, again, start, step, size in parts:
+        bar = p.get("bar", song["bar"])
         chords = parse_chords(p["chords"], bar)
         at = lambda t: chords[t * 2 // bar]             # chord at a step of this part
 
@@ -575,7 +734,7 @@ def render_song(song):
             elif comp == "pah":
                 play(t + late, short * step - 300, tuple(hz(n + 12) for n in ch[-3:]), 0.11, 0.125, 5.0)
         # lead, with an echo and a second voice on the later passes
-        full = again or p.get("up")
+        full = again or p.get("up") or p.get("full")
         vol = p.get("lead_vol", song.get("lead_vol", 0.13))
         for t, ln, n in parse_notes(p["lead"], bar):
             if n is None:

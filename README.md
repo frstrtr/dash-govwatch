@@ -165,7 +165,7 @@ tracker modules (`.xm`, `.s3m`, `.mod`, `.it`), `.ogg`, `.mp3`, `.wav` and `.fla
 that can't be played is skipped, and tracks added while the stream runs join at the next
 round. With nothing in the folder the stream is silent.
 
-`chiptune.py` writes ten looping 8-bit tunes, free to use (MIT):
+`chiptune.py` writes twelve looping 8-bit tunes, free to use (MIT):
 
 ```sh
 python3 chiptune.py ~/.config/govstream/music/                     # all of them
@@ -180,12 +180,14 @@ python3 chiptune.py ~/.config/govstream/music/march.wav liberty-bell   # one
 | `mountain-king-machine` | the same piece as an industrial machine: growling bass, crushed drums, a slow build, twice as long |
 | `toccata` | *Toccata and Fugue in D minor*, BWV 565, by Johann Sebastian Bach (public domain), with a machine beat: the opening and the fugue's first entries |
 | `gnossienne` | *Gnossienne No. 1* by Erik Satie (1890, public domain), as a slow industrial piece |
+| `four-seasons` | *The Four Seasons* by Antonio Vivaldi (1725, public domain): the opening of Spring and Autumn, the storm from Summer, Winter and its Largo |
+| `four-seasons-machine` | the same as an industrial machine, with a longer Winter |
 | `silent-corridor` | a night patrol: low pulse, long shadows |
 | `moonlit-rampart` | a gothic chase along the castle wall |
 | `ember-wings` | a firebird over old temples: Japanese scale, then the climb |
 | `zero-sector` | full speed through the last sector |
 
-The notes of the four classics were checked against the open scores of the Mutopia Project and
+The notes of the five classics were checked against the open scores of the Mutopia Project and
 other public sources; the arrangements are ours. The other tunes are original compositions in the
 sound of 1980s home computers and consoles; none of them quotes a game.
 
