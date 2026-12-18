@@ -72,7 +72,7 @@ ANIM_FRAMES = 14   # new-block animation: frames and seconds per frame
 ANIM_STEP = 0.11
 # fireworks: frames per event; the biggest event in a refresh sets the length
 FX_FRAMES = {"block": 16, "cross": 24, "deadline": 32, "trigger": 32, "show": 40, "selected": 44, "superblock": 64, "c2pool": 96, "novote": 30}
-FALL_FRAMES, DRAW_FRAMES, FALL_STEP = 18, 8, 0.045   # between the list and the details: letters fall, the new view is drawn
+FALL_FRAMES, RAIN_FRAMES, FALL_STEP = 18, 20, 0.045   # between the list and the details: one view falls apart, the next one falls in
 SNAKE_RAMP = (118, 46, 40, 34, 28, 22)   # head to tail, 256 colours
 SNAKE_A, SNAKE_B, SNAKE_C = 0.08, 0.80, 0.97   # view dims until A, the game runs until B, view is back by C
 # 256-colour ramps, bright to dark: particles fade along them as they fall
@@ -796,33 +796,23 @@ def plan_fall(frame, rng):
     return cols
 
 
-def fall_fx(cols, p, W, H):
-    """The letters let go one by one, fall faster and faster and pile up at the bottom, as in the old DOS virus."""
-    grid = [[(" ", "")] * W for _ in range(H)]
+def fall_fx(grid, cols, p, how):
+    """Draw falling letters into the grid: they let go one by one and fall faster and faster.
+
+    "pile": down to a heap at the bottom, as in the old DOS virus; "out": through the bottom of the
+    screen; "in": from above the screen to their own places. What is below stops a letter."""
+    H = len(grid)
     for c, letters in cols.items():
-        floor = H
+        floor = 3 * H if how == "out" else H
         for r, ch, code, t0 in letters:
-            if p > t0:
-                r += int(H * ((p - t0) / 0.5) ** 2)
-            floor = min(r, floor - 1)           # what is below stops it
-            if 0 <= floor and c < W:
+            t0 *= 0.3 if how == "out" else 1        # a heap goes almost at once
+            y = r + (int(H * ((p - t0) / 0.5) ** 2) if p > t0 else 0)
+            if how == "in":
+                y = min(r, y - H)
+            floor = min(y, floor - 1)
+            if 0 <= floor < H and c < len(grid[floor]):
                 grid[floor][c] = (ch, code)
-    return [line_of(row) for row in grid]
-
-
-def draw_fx(old, new, q, W, color):
-    """The new view is written over the old screen from the top, with a cursor."""
-    H = len(old)
-    row, part = divmod(q * H, 1)
-    out = []
-    for r in range(H):
-        line = new[r] if r < len(new) else ""
-        if r == int(row):
-            a, b, k = cells_of(line), cells_of(old[r]), int(part * W)
-            a = (a + [(" ", "")] * W)[:k] + [("█", "1;97" if color else "")]
-            line = line_of(a + b[len(a):])
-        out.append(old[r] if r > row else line)
-    return out
+    return grid
 
 
 def flash(out, plan, p, kinds, W, c256):
@@ -1806,12 +1796,17 @@ def main():
 
     def fall(old, new):
         H, W = max(len(old), len(new)), max(len(plain(l)) for l in old + new)
-        cols = plan_fall(old, random)
-        for k in range(1, FALL_FRAMES + DRAW_FRAMES):
+        goes, comes = plan_fall(old, random), plan_fall(new, random)
+        for k in range(1, FALL_FRAMES + RAIN_FRAMES):
+            grid = [[(" ", "")] * W for _ in range(H)]
             if k <= FALL_FRAMES:
-                heap = step = fall_fx(cols, k / float(FALL_FRAMES), W, H)
-            else:
-                step = draw_fx(heap, new, (k - FALL_FRAMES) / float(DRAW_FRAMES), W, paint.on)
+                fall_fx(grid, goes, k / float(FALL_FRAMES), "pile")
+            else:               # the last letter is down: the heap drops out, the new view drops in
+                p = (k - FALL_FRAMES) / float(RAIN_FRAMES)
+                fall_fx(fall_fx(grid, heap, p, "out"), comes, p, "in")
+            step = [line_of(row) for row in grid]
+            if k == FALL_FRAMES:
+                heap = plan_fall(step, random)
             show(step)
             if keyed.wait(FALL_STEP) or resized.is_set():     # a key or a resize: straight to the new view
                 return

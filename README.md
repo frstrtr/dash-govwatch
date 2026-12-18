@@ -9,7 +9,7 @@ masternode / evonode votes.
 
 [![A block mined by c2pool: the snake eats c2pool, then the view comes back with fireworks](docs/demo-c2pool.gif)](docs/demo.mp4)
 
-▶ [Full demo video, 54 s with music](docs/demo.mp4): every animation in turn, then the keys and the details of a proposal, recorded in a terminal on a live mainnet node.
+▶ [Full demo video, 57 s with music](docs/demo.mp4): every animation in turn, then the keys and the details of a proposal, recorded in a terminal on a live mainnet node.
 The events in the demo are replayed, not real, and so are the miner tags (`--demo-miner`).
 
 - **Read-only.** It only runs `dash-cli` queries (`getblockcount`, `getblockhash`,
@@ -64,7 +64,7 @@ Each event plays a short full-screen animation over the view (on a terminal, in
 | the `--highlight` proposal crosses | the biggest, flashing show |
 | voting deadline (trigger window opens) | crackling fireworks and a full-screen strobe |
 | superblock mined | the finale: flashing fireworks, strobe, and the superblock miner |
-| opening or closing the details | the letters fall and pile up at the bottom, as in the DOS virus Cascade, and a cursor writes the new view; any key skips it (terminal only) |
+| opening or closing the details | the letters fall and pile up at the bottom, as in the DOS virus Cascade; when the last one is down, the heap drops out of the screen and the letters of the new view fall in from above; any key skips it (terminal only) |
 
 | No vote | Superblock |
 |---|---|
@@ -108,7 +108,7 @@ like the table; `↑` / `↓` go to the next proposal without leaving the view:
 
 ![Details of a proposal](docs/screenshot-details.png)
 
-![The letters fall and the new view is written](docs/demo-cascade.gif)
+![The letters fall, and the new view falls in from above](docs/demo-cascade.gif)
 
 - how many evonode or masternode votes are missing to the threshold
 - URL, amount, payment window and which payment comes next, submission time, payment address, hash
