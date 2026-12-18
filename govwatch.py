@@ -52,6 +52,8 @@ FRESH_S = 300    # a vote or count change this new is drawn bright
 RECENT_S = 900   # then normal; older votes in the list are dim
 RATE_BUCKET_S = 600
 RATE_BUCKETS = 18  # 3 h of 10-minute buckets in the vote-rate strip
+ANIM_FRAMES = 14   # new-block animation: frames and seconds per frame
+ANIM_STEP = 0.11
 # 3-row digits for the milestone panel
 BIG = {"0": ("┏━┓", "┃ ┃", "┗━┛"), "1": (" ┓ ", " ┃ ", " ┻ "), "2": ("┏━┓", "┏━┛", "┗━━"),
        "3": ("┏━┓", " ━┫", "┗━┛"), "4": ("┓ ┓", "┗━┫", "  ┛"), "5": ("┏━━", "┗━┓", "┗━┛"),
@@ -78,6 +80,7 @@ def parse_args():
     ap.add_argument("--no-color", action="store_true", help="plain text without colours")
     ap.add_argument("--color", action="store_true", help="colours even when the output is not a terminal")
     ap.add_argument("--frames", action="store_true", help="for a video feed: plain frames, each ended by a form feed")
+    ap.add_argument("--no-anim", action="store_true", help="no new-block animation")
     ap.add_argument("--zmq", default="auto",
                     help="auto (default): ask the node (getzmqnotifications) for its block and governance feeds; "
                          "off: polling only; or tcp://HOST:PORT[,...] to subscribe there")
@@ -242,6 +245,7 @@ class State:
         self.pulse = {}       # proposal hash -> time its yes/no/abstain counts last changed
         self.rate = []        # weighted votes per 10-minute bucket, oldest first
         self.scanned = False
+        self.anim = None      # new-block animation phase 0..1, None when idle
 
 
 def hm(ts, off):
@@ -301,6 +305,46 @@ def big(text):
         for i in range(3):
             rows[i] += g[i] + " "
     return rows
+
+
+def runs(chars, styles, paint):
+    """Paint a line char by char, one escape sequence per run of equal style."""
+    out, cur, buf = [], None, ""
+    for c, sy in zip(chars, styles):
+        if sy != cur and buf:
+            out.append(paint(buf, *cur))
+            buf = ""
+        cur = sy
+        buf += c
+    if buf:
+        out.append(paint(buf, *cur))
+    return "".join(out)
+
+
+def banner(h, p, W, paint):
+    """A comet sweeps a rule left to right under a NEW BLOCK label."""
+    L = max(30, W - 1)
+    txt = " ◆ NEW BLOCK %s ◆ " % num(h)
+    s0 = (L - len(txt)) // 2
+    x = int(p * (L + 18)) - 18
+    flash = ("yellow", "b", "rev") if int(p * ANIM_FRAMES) % 2 == 0 else ("yellow", "b")
+    chars, styles = [], []
+    for i in range(L):
+        if s0 <= i < s0 + len(txt):
+            chars.append(txt[i - s0])
+            styles.append(flash)
+        elif x <= i < x + 18:
+            k = i - x
+            chars.append("━" if k < 12 else ("═" if k < 17 else "◆"))
+            styles.append(("cyan", "b") if k > 8 else ("cyan",))
+        else:
+            chars.append("─")
+            styles.append(("dim",))
+    return runs(chars, styles, paint)
+
+
+def ease(p):
+    return 1.0 - (1.0 - p) ** 3
 
 
 def vu(vals):
@@ -549,7 +593,7 @@ def render(st, snap, args, paint, err=""):
         out.append(paint("RPC error: " + err, "red", "b"))
     if H >= 30 and W >= 100:
         out.extend(panel(st, snap, args, paint, W, lw, ls, bt, off))
-    out.append("")
+    out.append(banner(h, st.anim, W, paint) if st.anim is not None else "")
 
     compact = W < 125
     name_w = 26 if W >= 110 else 18
@@ -620,13 +664,17 @@ def render(st, snap, args, paint, err=""):
             line += " %8s %8s" % (yn(tp[0], tp[1]) if tp else "…", yn(tp[2], tp[3]) if tp else "…")
         line += " " + paint("%-9s" % s, *sc) + " "
         if bar_w:
-            line += paint(bar(r["abs"], snap["thr"], scale, bar_w), *sc)
+            g = 1.0 if st.anim is None else ease(st.anim)
+            line += paint(bar(r["abs"] * g, snap["thr"], scale, bar_w), *sc)
         if spark_w:
             series = st.trend.get(r["hash"])
             if series:
                 seg = "%+4d " % (series[-1] - series[0]) + spark(series, TREND_N)
             else:
                 seg = "     " + spark(list(st.hist.get(r["hash"], [])), TREND_N)
+            if st.anim is not None:
+                n = int(len(seg) * ease(st.anim))
+                seg = seg[:n] + " " * (len(seg) - n)
             line += " " + paint(seg, "cyan" if hl else "dim")
         if hl:
             line = paint(plain(line).ljust(W - 1), "rev", "b")
@@ -685,6 +733,9 @@ def panel(st, snap, args, paint, W, lw, ls, bt, off):
         ok = r["abs"] >= snap["thr"]
         groups.append(("absY / %d  %s" % (snap["thr"], trunc(r["name"], 18)), "%d/%d" % (r["abs"], snap["thr"]),
                        ("green", "b") if ok else ("red", "b")))
+    if st.anim is not None:
+        f = int(st.anim * ANIM_FRAMES)
+        groups[0] = (groups[0][0], groups[0][1], ("yellow", "b") if f % 2 == 0 else ("cyan", "b"))
     cols = [big(txt) for _, txt, _ in groups]
     widths = [max(len(c[0]), len(g[0])) + 3 for c, g in zip(cols, groups)]
     lines = ["".join(paint(g[0].ljust(wd), "dim") for g, wd in zip(groups, widths))]
@@ -701,6 +752,10 @@ def panel(st, snap, args, paint, W, lw, ls, bt, off):
     wpos = min(bw - 1, max(0, int((snap["win"] - start) * bw / float(cyc))))
     cells = ["█" if k < pos else "░" for k in range(bw)]
     cells[wpos] = "┃"
+    if st.anim is not None and pos > 0:
+        q = min(pos - 1, int(ease(st.anim) * pos))
+        for k in range(max(0, q - 3), q + 1):
+            cells[k] = "▓" if k == q else "▒"
     lines.append("SB cycle ▕%s▏ %3d%%   %s" % (paint("".join(cells), "cyan"), 100 * (snap["h"] - start) // cyc, state))
     return lines
 
@@ -761,6 +816,17 @@ def main():
     if tty:
         sys.stdout.write("\033[?1049h\033[?25l")
 
+    def show(frame):
+        if tty:
+            sys.stdout.write("\033[H" + "\n".join(l + "\033[K" for l in frame) + "\033[J")
+        else:
+            sys.stdout.write("\n".join(frame) + "\n")
+        if args.frames:
+            sys.stdout.write("\f")
+        sys.stdout.flush()
+
+    shown_h = None
+
     while True:
         t0 = time.time()
         err = ""
@@ -779,6 +845,13 @@ def main():
         if snap is None:
             sys.stdout.write(("\033[H\033[J" if tty else "") + "waiting for dash-cli: %s\n" % err)
         else:
+            if shown_h is not None and snap["h"] != shown_h and (tty or args.frames) and not args.no_anim:
+                for k in range(ANIM_FRAMES):
+                    st.anim = k / float(ANIM_FRAMES)
+                    show(render(st, snap, args, paint, err))
+                    time.sleep(ANIM_STEP)
+                st.anim = None
+            shown_h = snap["h"]
             frame = render(st, snap, args, paint, err)
             if tty:
                 sys.stdout.write("\033[H" + "\n".join(l + "\033[K" for l in frame) + "\033[J")
