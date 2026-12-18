@@ -287,7 +287,7 @@ def bar(v, thr, scale, w):
         return ""
     fill = int(round(v / scale * w)) if v > 0 else 0
     fill = max(0, min(w, fill))
-    cells = ["█"] * fill + [" "] * (w - fill)
+    cells = ["▓"] * fill + ["░"] * (w - fill)
     tpos = min(w - 1, int(round(thr / scale * w)))
     if fill <= tpos:
         cells[tpos] = "┃"
@@ -665,7 +665,9 @@ def render(st, snap, args, paint, err=""):
         line += " " + paint("%-9s" % s, *sc) + " "
         if bar_w:
             g = 1.0 if st.anim is None else ease(st.anim)
-            line += paint(bar(r["abs"] * g, snap["thr"], scale, bar_w), *sc)
+            cells = bar(r["abs"] * g, snap["thr"], scale, bar_w)
+            track = tuple(x for x in sc if x != "b") or ("dim",)   # ░ in the row colour, without bold
+            line += runs(cells, [sc if c == "▓" else (("b",) if c == "┃" else track) for c in cells], paint)
         if spark_w:
             series = st.trend.get(r["hash"])
             if series:
@@ -750,12 +752,12 @@ def panel(st, snap, args, paint, W, lw, ls, bt, off):
     bw = max(10, min(60, W - 60))
     pos = min(bw, max(0, int((snap["h"] - start) * bw / float(cyc))))
     wpos = min(bw - 1, max(0, int((snap["win"] - start) * bw / float(cyc))))
-    cells = ["█" if k < pos else "░" for k in range(bw)]
+    cells = ["▓" if k < pos else "░" for k in range(bw)]
     cells[wpos] = "┃"
     if st.anim is not None and pos > 0:
         q = min(pos - 1, int(ease(st.anim) * pos))
         for k in range(max(0, q - 3), q + 1):
-            cells[k] = "▓" if k == q else "▒"
+            cells[k] = "█" if k == q else "▒"
     lines.append("SB cycle ▕%s▏ %3d%%   %s" % (paint("".join(cells), "cyan"), 100 * (snap["h"] - start) // cyc, state))
     return lines
 
