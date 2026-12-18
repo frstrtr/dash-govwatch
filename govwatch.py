@@ -522,6 +522,22 @@ def overlay(out, plan, p, paint, W, c256=False):
     return [line_of(g) for g in grid]
 
 
+def flash(out, plan, p, kinds, W, c256):
+    """Strobe the whole screen for the superblock and the voting deadline."""
+    ks = {k[0] for k in kinds}
+    if not ks & {"superblock", "deadline"}:
+        return out
+    f = int(p * plan["frames"])
+    if not ((f < 12 and f % 2 == 0) or f % 8 == 0):   # fast strobe first, then a pulse every 8 frames
+        return out
+    sb = "superblock" in ks
+    if c256:   # a coloured background on a terminal
+        code = ("1;30;43" if sb else "1;97;45") if f % 4 == 0 else ("1;30;46" if sb else "1;30;43")
+    else:      # the stream feed draws no backgrounds: flash the text colour instead
+        code = ("1;33" if sb else "1;35") if f % 4 == 0 else "1;36"
+    return ["\033[%sm%s\033[0m" % (code, plain(l)[:W - 1].ljust(W - 1)) for l in out]
+
+
 def fx_label(kinds, st, snap):
     nm = lambda hh: trunc(st.names.get(hh, hh[:8]), 30)
     ks = {k[0]: k for k in kinds}
@@ -954,6 +970,8 @@ def render(st, snap, args, paint, err=""):
         if st.fx_plan is None:
             st.fx_plan = plan_fx(st.fx_kinds, st, W, len(out), repr(st.fx_kinds))
         out = overlay(out, st.fx_plan, st.anim, paint, W, st.fx_256)
+        if paint.on:
+            out = flash(out, st.fx_plan, st.anim, st.fx_kinds, W, st.fx_256)
     return out
 
 
