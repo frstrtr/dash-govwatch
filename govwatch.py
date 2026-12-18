@@ -255,7 +255,8 @@ def coinbase_tag(script_hex):
     for r in re.findall(rb"[\x20-\x7e]{4,}", b):
         w = r.decode().strip()
         core = w.replace(" ", "")
-        if core and sum(c.isalpha() for c in core) * 2 >= len(core):   # mostly letters, not hash noise
+        tagged = len(core) >= 6 or "/" in w or " " in w                 # short bare runs are byte noise
+        if core and tagged and sum(c.isalpha() for c in core) * 2 >= len(core):   # mostly letters
             words.append(w)
     return " ".join(w for w in words if w)[:60]
 
