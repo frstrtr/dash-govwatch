@@ -23,6 +23,9 @@ Keys
                       Up / Down go to the next one, Enter or Space again returns to the list
   Esc                 back to the list, then to the --highlight proposal and the top of the table
   f                   fire a show
+  Mouse               a click selects a proposal, a double click opens it, a click in the
+                      details goes back, the wheel moves the selection; --no-mouse turns it off
+                      (while it is on, hold Shift, or Option / Fn on a Mac, to select text)
 
 Columns
   absY    yes minus no, weighted (an evonode vote counts 4); this is what funds
@@ -86,6 +89,7 @@ BIG = {"0": ("┏━┓", "┃ ┃", "┗━┛"), "1": (" ┓ ", " ┃ ", " ┻
 TARGET_SPACING = 150  # Dash Core estimates the superblock time with the 150 s target spacing
 TREND_H = 48          # hours of history in the trend column
 TREND_N = 12          # points in the trend column
+DOUBLE_S = 0.45       # two clicks on a row within this time are a double click
 
 
 def parse_args():
@@ -103,6 +107,7 @@ def parse_args():
     ap.add_argument("--no-color", action="store_true", help="plain text without colours")
     ap.add_argument("--color", action="store_true", help="colours even when the output is not a terminal")
     ap.add_argument("--frames", action="store_true", help="for a video feed: plain frames, each ended by a form feed")
+    ap.add_argument("--no-mouse", action="store_true", help="leave the mouse to the terminal (plain text selection)")
     ap.add_argument("--no-anim", action="store_true", help="no new-block animation or fireworks")
     ap.add_argument("--demo-anim", dest="demo_fx", action="store_const", const="sizes",
                     help="play a small, a big and the biggest show once at start (same as --demo-fx sizes)")
@@ -379,6 +384,8 @@ class State:
         self.page = 10        # rows in it at the last render
         self.keys = False     # the arrow keys work here (shown as a hint)
         self.detail = False   # Enter or Space opened the selected proposal in place of the table
+        self.lines = {}       # screen row -> proposal hash in the table drawn last, for the mouse
+        self.clicked = (None, 0.0)   # (hash, time) of the last click on a row
         self.fx_256 = False   # 256-colour fireworks on a terminal; the stream feed keeps the basic colours
         self.prev_status = {}
 
@@ -1104,21 +1111,32 @@ KEY_SEQ = {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down", b"[5~": "pgup
            b"[F": "end", b"OF": "end", b"[4~": "end", b"[8~": "end"}
 KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"F": "fire",
            b"\r": "open", b"\n": "open", b" ": "open"}
-ESC_SEQ = re.compile(rb"\x1b(\[[0-9;]*[@-~]|O[@-~])")
+ESC_SEQ = re.compile(rb"\x1b(\[[<0-9;]*[@-~]|O[@-~])")
+MOUSE = re.compile(rb"\[<(\d+);(\d+);(\d+)M")          # a button press in the SGR form: button; column; row
 
 
 def split_keys(buf, final=False):
-    """Terminal input -> (key names, bytes to keep). A lone ESC is the Esc key only when `final`: no more bytes came."""
+    """Terminal input -> (key names, bytes to keep). A lone ESC is the Esc key only when `final`: no more bytes came.
+
+    A left click comes out as ("click", screen row), the wheel as up and down.
+    """
     out = []
     while buf:
         if buf[:1] == b"\x1b":
             m = ESC_SEQ.match(buf)
             if m:
-                if m.group(1) in KEY_SEQ:
+                mouse = MOUSE.fullmatch(m.group(1))
+                if mouse:
+                    button = int(mouse.group(1)) & ~28       # without Shift, Alt and Ctrl
+                    if button == 0:
+                        out.append(("click", int(mouse.group(3)) - 1))
+                    elif button in (64, 65):
+                        out.append("up" if button == 64 else "down")
+                elif m.group(1) in KEY_SEQ:
                     out.append(KEY_SEQ[m.group(1)])
                 buf = buf[m.end():]
                 continue
-            if not final and re.fullmatch(rb"\x1b(\[[0-9;]*|O)?", buf):
+            if not final and re.fullmatch(rb"\x1b(\[[<0-9;]*|O)?", buf):
                 break                                    # the rest of the sequence is still on its way
             out.append("esc")
             buf = buf[1:]
@@ -1155,6 +1173,26 @@ def move_selection(st, rows, key):
         step = {"up": -1, "down": 1, "pgup": -st.page, "pgdn": st.page}[key]
         new = max(0, min(last, cur + step))
     st.highlight, st.nav = rows[new]["hash"], True
+    return True
+
+
+def click(st, row, now):
+    """A left click on a screen row: select, open on a double click, leave the details. True when it changed something."""
+    h0, t0 = st.clicked
+    st.clicked = (None, now)
+    if st.detail:
+        if now - t0 < DOUBLE_S:         # one click too many after the double click that opened it
+            return False
+        st.detail = False
+        return True
+    h = st.lines.get(row)
+    if h is None:
+        return False
+    if h == h0 and now - t0 < DOUBLE_S:
+        st.detail = True
+    else:
+        st.clicked = (h, now)
+    st.highlight, st.nav = h, True
     return True
 
 
@@ -1230,7 +1268,7 @@ def details(st, snap, r, args, paint, W, room, base):
 
     # title and the bar to the threshold
     title = "▶ %d of %d  %s" % (snap["rows"].index(r) + 1, len(snap["rows"]), r["name"])
-    hints = ("↑/↓ other proposals, Enter or Space back to the list", "Enter or Space: back", "Enter: back", "")
+    hints = ("↑/↓: other proposals, Enter, Space or a click: back to the list", "Enter or a click: back", "Enter: back", "")
     free = W - 1 - len(title) - 3 - len(s) - 3
     head = [paint(title, *mark) + "   " + paint(s, "green" if good else "yellow", "b")
             + "   " + paint(next(x for x in hints if len(x) <= max(0, free)), "dim")]
@@ -1553,11 +1591,12 @@ def render(st, snap, args, paint, err=""):
             cells += [(" ", "")] * (W - 1 - len(cells))
             line = line_of([(ch, EPIC["row"] + ";" + (code or EPIC["text"])) for ch, code in cells])
         out.append(line)
+    st.lines = {pos[0]: hh for hh, pos in st.rowpos.items()}
     if len(rows) > len(shown) or st.keys:
         first = st.top if st.nav else 0
         above, below = first, len(rows) - len(shown) - first
         more = " · ".join(x for x in ("▲ %d more above" % above if above > 0 else "", "▼ %d more below" % below if below > 0 else "") if x)
-        hint = "↑/↓ select, Enter details, PgUp/PgDn page" + (", Esc back" if st.nav else "") if st.keys else "use --rows or a taller terminal"
+        hint = "↑/↓ or click: select, Enter or double click: details, PgUp/PgDn: page" + (", Esc: back" if st.nav else "") if st.keys else "use --rows or a taller terminal"
         hint = "" if getattr(args, "frames", False) else "   (" + hint + ")"     # viewers of a stream can't do either
         out.append(paint(trunc("    " + more + hint, W - 1), "dim"))
 
@@ -1715,7 +1754,7 @@ def main():
     st.fx_256 = sys.stdout.isatty() and not args.frames
     st.ascii_tags = bool(getattr(args, "frames", False))
     keyed = threading.Event()
-    if tty and sys.stdin.isatty():  # arrow keys move the selection, Enter opens it, f fires a show
+    if tty and sys.stdin.isatty():  # arrow keys and clicks move the selection, Enter opens it, f fires a show
         import termios
         import tty as ttymode
         fd = sys.stdin.fileno()
@@ -1724,6 +1763,9 @@ def main():
         term.append(lambda: termios.tcsetattr(fd, termios.TCSADRAIN, saved))
 
         st.keys = True
+        if not args.no_mouse:
+            sys.stdout.write("\033[?1000h\033[?1006h")      # report clicks and the wheel, in the SGR form
+            term.append(lambda: os.write(sys.stdout.fileno(), b"\033[?1006l\033[?1000l"))
 
         def keys():
             buf = b""
@@ -1742,7 +1784,7 @@ def main():
                             st.fx_queue.append([("show", 0)])
                             hit = True
                     elif st.last is not None:
-                        hit = move_selection(st, st.last["rows"], k) or hit
+                        hit = (click(st, k[1], time.time()) if isinstance(k, tuple) else move_selection(st, st.last["rows"], k)) or hit
                 if hit:
                     keyed.set()
                     wake.set()

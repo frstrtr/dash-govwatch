@@ -85,6 +85,10 @@ the big digits.
 | `Enter` or `Space` | open the selected proposal; the same key again returns to the list |
 | `Esc` | back to the list, then to the `--highlight` proposal and the top of the table |
 | `f` | fire a show |
+| mouse | a click selects a proposal, a double click opens it, a click in the details goes back to the list, the wheel moves the selection |
+
+While govwatch listens to the mouse, hold `Shift` (on a Mac usually `Option` or `Fn`) to select
+text in the terminal, or start it with `--no-mouse`.
 
 The big digits, the trigger line ("INCLUDED" / "NOT included") and the purple marks follow
 the selection. The `--highlight` proposal keeps its purple numbers, bar and trend while another
