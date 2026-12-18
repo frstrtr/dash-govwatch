@@ -307,6 +307,39 @@ def bar(v, thr, scale, w):
     return "".join(cells)
 
 
+def clip_ansi(line, n):
+    """Cut a coloured line to n visible characters, keeping its escape codes balanced."""
+    if len(ANSI.sub("", line)) <= n:
+        return line
+    out, seen, pos = [], 0, 0
+    for m in ANSI.finditer(line):
+        take = line[pos:m.start()][:max(0, n - seen)]
+        out.append(take)
+        seen += len(take)
+        out.append(m.group(0))
+        pos = m.end()
+    out.append(line[pos:][:max(0, n - seen)])
+    return "".join(out) + "\033[0m"
+
+
+def layout(W):
+    """Columns for a width: drop the trend, then poll and 1h/6h, before names get shorter.
+
+    Returns (name width, 1h/6h columns, poll column, trend width).
+    """
+    base = 4 + 48 + 11 + 1 + 20           # number columns, status, room for a 20-cell bar
+    name_w, tempo, poll, spark = 26, True, True, TREND_N + 5
+    if W < 100:                           # compact layout for narrow terminals
+        return (18 if W >= 72 else 12), False, False, 0
+    if base + name_w + 18 + spark + 1 > W:
+        spark = 0
+    if base + name_w + (18 if tempo else 0) > W:
+        tempo = poll = False
+    if base - 6 + name_w > W:
+        name_w = max(12, W - (base - 6))
+    return name_w, tempo, poll, spark
+
+
 def plain(s):
     return ANSI.sub("", s)
 
@@ -756,19 +789,16 @@ def render(st, snap, args, paint, err=""):
         out.extend(panel(st, snap, args, paint, W, lw, ls, bt, off))
     out.append(banner(st.fx_label or "◆ NEW BLOCK %s ◆" % num(h), st.anim, W, paint) if st.anim is not None else "")
 
-    compact = W < 125
-    name_w = 26 if W >= 110 else 18
-    tempo_cols = not compact
-    spark_w = 0 if compact else TREND_N + 5
-    fixed = 4 + name_w + 48 + (18 if tempo_cols else 0) + 11
-    bar_w = W - fixed - (spark_w + 1 if spark_w else 0) - 1
-    if bar_w < 10 and spark_w:
-        spark_w = 0
-        bar_w = W - fixed - 1
-    bar_w = max(0, bar_w)
+    name_w, tempo_cols, poll_col, spark_w = layout(W)
+    fixed = 4 + name_w + (48 if poll_col else 42) + (18 if tempo_cols else 0) + 11
+    bar_w = max(0, W - fixed - (spark_w + 1 if spark_w else 0) - 1)
+    if bar_w < 8:
+        bar_w = 0
     scale = float(max([snap["thr"] * 1.3] + [r["abs"] for r in snap["rows"]]))
 
-    hdr = "%3s %-*s %8s %5s %5s %5s %4s %3s %5s %5s" % ("#", name_w, "proposal", "DASH", "pays", "absY", "yes", "no", "ab", "run", "poll")
+    hdr = "%3s %-*s %8s %5s %5s %5s %4s %3s %5s" % ("#", name_w, "proposal", "DASH", "pays", "absY", "yes", "no", "ab", "run")
+    if poll_col:
+        hdr += " %5s" % "poll"
     if tempo_cols:
         hdr += " %8s %8s" % ("1h y/n", "6h y/n")
     hdr += " %-9s " % "status"
@@ -816,8 +846,10 @@ def render(st, snap, args, paint, err=""):
             sc = ("dim",)
         name = paint("%-*s" % (name_w, trunc(r["name"], name_w)), *(("cyan", "b") if hl else (("dim",) if dim else ())))
         pays = "%d/%d" % (r["kpay"], r["npay"]) if r.get("npay", 1) > 1 else "·"
-        nums = " %8s %5s %5d %5d %4d %3d %5s %5s" % ("%.2f" % r["amount"] if r["amount"] < 100000 else "%.0f" % r["amount"],
-                                                 pays, r["abs"], r["yes"], r["no"], r["ab"], signed(r["drun"]), signed(r["dpoll"]))
+        nums = " %8s %5s %5d %5d %4d %3d %5s" % ("%.2f" % r["amount"] if r["amount"] < 100000 else "%.0f" % r["amount"],
+                                             pays, r["abs"], r["yes"], r["no"], r["ab"], signed(r["drun"]))
+        if poll_col:
+            nums += " %5s" % signed(r["dpoll"])
         age = now - st.pulse.get(r["hash"], -1e9)
         ns = ("yellow", "b") if age < FRESH_S else (("yellow",) if age < RECENT_S else (("dim",) if dim else ()))
         line = paint(("▶%2d " if hl else "%3d ") % i, *(("cyan", "b") if hl else ())) + name + paint(nums, *ns)
@@ -879,7 +911,7 @@ def render(st, snap, args, paint, err=""):
         elif age >= RECENT_S:
             vl = paint(plain(vl), "dim")
         out.append(" " + vl)
-    out = out[:max(1, H - 1)]
+    out = [clip_ansi(l, W - 1) for l in out[:max(1, H - 1)]]
     out.append(paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
                      % (hms(now, off), zmq_status(st), args.interval, args.tempo_every,
                         "" if getattr(args, "frames", False) else " · Ctrl-C quits"), "dim"))
@@ -974,6 +1006,14 @@ def main():
 
     signal.signal(signal.SIGINT, restore)
     signal.signal(signal.SIGTERM, restore)
+    resized = threading.Event()
+
+    def on_resize(*_):
+        resized.set()
+        wake.set()
+
+    if tty and hasattr(signal, "SIGWINCH"):  # --frames and --once keep a fixed size
+        signal.signal(signal.SIGWINCH, on_resize)
     if args.frames:  # a feed over ssh ends with its reader: stdin closes when the ssh client goes away
         def watch_stdin():
             while sys.stdin.buffer.read(4096):
@@ -1047,6 +1087,14 @@ def main():
         while time.time() < deadline:
             if wake.wait(max(0.0, deadline - time.time())):
                 wake.clear()
+                if resized.is_set():
+                    resized.clear()
+                    time.sleep(0.05)  # let a drag settle; later resizes set the flag again
+                    if st.last is not None:
+                        sys.stdout.write("\033[2J")
+                        show(render(st, st.last, args, paint, err))
+                    if not cues:
+                        continue
                 time.sleep(1.5)  # let a burst of notifications arrive
                 time.sleep(max(0.0, t0 + 3 - time.time()))  # at most one refresh per 3 s
                 break
