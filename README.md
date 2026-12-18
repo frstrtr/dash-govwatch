@@ -10,6 +10,7 @@ masternode / evonode votes.
 [![A block mined by c2pool: the snake eats c2pool, then the view comes back with fireworks](docs/demo-c2pool.gif)](docs/demo.mp4)
 
 ▶ [Full demo video, 40 s with music](docs/demo.mp4): every animation in turn, recorded from the stream renderer on a live mainnet node.
+The events in the demo are replayed, not real, and so are the miner tags (`--demo-miner`).
 
 - **Read-only.** It only runs `dash-cli` queries (`getblockcount`, `getblockhash`,
   `getblockheader`, `getblock`, `getrawtransaction`, `getgovernanceinfo`, `getzmqnotifications`,
@@ -61,7 +62,9 @@ Each event plays a short full-screen animation over the view (on a terminal, in
 
 ```sh
 python3 govwatch.py --demo-anim                        # a small, a big and the biggest show at start
-python3 govwatch.py --demo-fx all --demo-novote DCG    # every animation once; the pac-man runs on the DCG proposal
+python3 govwatch.py --demo-fx all --demo-novote DCG --demo-cross pshenmic --demo-miner /P2Pool-DASH/c2pool/
+                    # every animation once (the recorded demo): pac-man on DCG, threshold shows on the
+                    # pshenmic proposals, c2pool shown as the miner of the newest block and the superblock
 python3 govwatch.py --no-anim                          # no animations
 ```
 
