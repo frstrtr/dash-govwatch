@@ -60,6 +60,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 
 SPARK = "▁▂▃▄▅▆▇█"
@@ -89,7 +90,10 @@ BIG = {"0": ("┏━┓", "┃ ┃", "┗━┛"), "1": (" ┓ ", " ┃ ", " ┻
        "6": ("┏━━", "┣━┓", "┗━┛"), "7": ("━━┓", "  ┃", "  ┛"), "8": ("┏━┓", "┣━┫", "┗━┛"),
        "9": ("┏━┓", "┗━┫", "┗━┛"), ":": (" ", "╻", "╹"), "/": ("  ╱", " ╱ ", "╱  "),
        "-": ("   ", "━━━", "   "), " ": (" ", " ", " ")}
-TARGET_SPACING = 150  # Dash Core estimates the superblock time with the 150 s target spacing
+TARGET_SPACING = 157.2  # Dash Core estimates superblock times with 2.62 minutes a block
+SB_FUDGE = 7200       # and accepts a superblock up to 2 h outside a proposal's payment window
+SB_HISTORY = 60       # past superblocks looked up at most, to count the payments of long proposals
+SLOW_S = 10           # a node that takes longer than this to answer is mentioned on the screen
 TREND_H = 48          # hours of history in the trend column
 TREND_N = 12          # points in the trend column
 DOUBLE_S = 0.45       # two clicks on a row within this time are a double click
@@ -125,18 +129,40 @@ def parse_args():
     ap.add_argument("--zmq", default="auto",
                     help="auto (default): ask the node (getzmqnotifications) for its block and governance feeds; "
                          "off: polling only; or tcp://HOST:PORT[,...] to subscribe there")
-    return ap.parse_args()
+    args = ap.parse_args()
+    for name in ("interval", "tempo_every"):
+        if getattr(args, name) < 1:
+            ap.error("--%s needs at least 1 second" % name.replace("_", "-"))
+    if args.rows < 0:
+        ap.error("--rows can't be negative")
+    args.highlight = args.highlight.lower()
+    if args.zmq not in ("auto", "off") and not all(re.fullmatch(r"(tcp://)?[^/]+:\d+", a.strip()) for a in args.zmq.split(",")):
+        ap.error("--zmq takes auto, off or tcp://HOST:PORT[,...]")
+    return args
 
 
 class Rpc:
-    def __init__(self, cmd):
-        self.cmd = shlex.split(cmd)
+    """dash-cli. The caller holds `lock` (if there is one); it is free for the others while the node works."""
+
+    def __init__(self, cmd, lock=None):
+        self.cmd, self.lock = shlex.split(cmd), lock
+        self.since = None       # when the request the node is working on was sent
 
     def __call__(self, *a):
         args = [str(x) for x in a]
-        r = subprocess.run(self.cmd + args, capture_output=True, text=True, timeout=90)
+        self.since = time.time()
+        if self.lock:
+            self.lock.release()
+        try:
+            r = subprocess.run(self.cmd + args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("%s: no answer in 90 s" % " ".join(args)) from None
+        finally:
+            self.since = None
+            if self.lock:
+                self.lock.acquire()
         if r.returncode != 0:
-            raise RuntimeError("%s: %s" % (" ".join(args), (r.stderr or r.stdout).strip()[:160]))
+            raise RuntimeError("%s: %s" % (" ".join(args), one_line(r.stderr or r.stdout)[:160]))
         s = r.stdout.strip()
         try:
             return json.loads(s)
@@ -241,7 +267,7 @@ def start_zmq(args, rpc, on_topic):
             notes = []
         for n in notes if isinstance(notes, list) else []:
             topic = str(n.get("type", ""))[3:]  # "pubhashblock" -> "hashblock"
-            if topic in ZMQ_TOPICS and n.get("address"):
+            if topic in ZMQ_TOPICS and str(n.get("address", "")).startswith("tcp://"):
                 feeds.setdefault(n["address"], []).append(topic)
     else:
         for a in args.zmq.split(","):
@@ -372,6 +398,9 @@ class State:
         self.scanned = False
         self.anim = None      # new-block animation phase 0..1, None when idle
         self.miners = {}      # height -> coinbase text
+        self.sb_times = {}    # height -> time of a mined superblock
+        self.note = ""        # a hint about --highlight, shown in the footer
+        self.skip = False     # Esc ends the running show
         self.ascii_tags = False
         self.blk_miner = None  # (height, text) of the newest block
         self.sb_miner = None   # (height, text) of the last superblock, kept until the next one
@@ -380,7 +409,8 @@ class State:
         self.fx_plan = None
         self.fx_label = None
         self.rowpos = {}      # proposal hash -> (screen row, threshold column) from the last render
-        self.highlight = ""   # the selected proposal: a hash prefix from --highlight, or a full hash picked with the keys
+        self.zmq = []         # the subscriber threads
+        self.highlight = ""   # the selected proposal: from --highlight, or picked with the keys
         self.home = ""        # the --highlight proposal, where Esc returns
         self.nav = False      # the keys moved the selection: the table is a scrolling window
         self.top = 0          # first row of that window
@@ -413,6 +443,11 @@ def ago(sec):
 def clean(s):
     """Text from a proposal, without control characters that a terminal would act on."""
     return "".join(ch for ch in str(s) if ch.isprintable())
+
+
+def one_line(s):
+    """The same for a message of several lines, such as the errors of dash-cli."""
+    return " ".join(clean(" ".join(str(s).split())).split())
 
 
 def signed(n):
@@ -936,6 +971,19 @@ def num(n, d=0):
     return ("{:,.%df}" % d).format(n)
 
 
+def superblocks(rpc, st, sb, cycle, since, now, sb_epoch):
+    """Times of the superblocks around the next one: (mined ones back to `since`, the next ones by estimate)."""
+    past, height = [], sb - cycle
+    while height > 0 and len(past) < SB_HISTORY:
+        if height not in st.sb_times:
+            st.sb_times[height] = int(rpc("getblockheader", rpc("getblockhash", height))["time"])
+        past.append(st.sb_times[height])
+        if past[-1] < since:
+            break
+        height -= cycle
+    return past, [sb_epoch + k * cycle * TARGET_SPACING for k in range(SB_HISTORY)]
+
+
 def poll(rpc, st):
     now = time.time()
     h = int(rpc("getblockcount"))
@@ -957,6 +1005,30 @@ def poll(rpc, st):
     win = sb - int(gi["superblockmaturitywindow"])
     sb_epoch = now + (sb - h) * TARGET_SPACING
     cycle = int(gi.get("superblockcycle", 16616) or 16616)
+    rows = []
+    for hh, p in props.items():
+        try:
+            d = json.loads(p.get("DataString", "{}"))
+        except ValueError:
+            d = {}
+        rows.append(dict(hash=hh, name=clean(d.get("name", hh[:12])), url=clean(d.get("url", "")),
+                         created=int(p.get("CreationTime", 0) or 0), collateral=clean(p.get("CollateralHash", "")),
+                         amount=float(d.get("payment_amount", 0) or 0),
+                         addr=clean(d.get("payment_address", "")),
+                         start=int(d.get("start_epoch", 0) or 0), end=int(d.get("end_epoch", 0) or 0),
+                         abs=int(p.get("AbsoluteYesCount", 0)), yes=int(p.get("YesCount", 0)),
+                         no=int(p.get("NoCount", 0)), ab=int(p.get("AbstainCount", 0))))
+    rows.sort(key=lambda r: (r["abs"], r["hash"]), reverse=True)        # equal absY: Dash Core takes the greater hash first
+
+    # multi-month proposals: payment k of n, counted in superblocks that fall into the payment window
+    past, coming = superblocks(rpc, st, sb, cycle, min([max(r["start"], r["created"]) for r in rows] or [now]), now, sb_epoch)
+    for r in rows:
+        lo, hi = r["start"] - SB_FUDGE, r["end"] + SB_FUDGE
+        paid = sum(1 for t in past if max(lo, r["created"]) <= t <= hi)
+        ahead = [lo <= t <= hi for t in coming]
+        r["npay"] = paid + sum(ahead)
+        r["kpay"] = paid + 1 if ahead[0] else (0 if any(ahead) else r["npay"])
+
     if st.blk_miner is None or st.blk_miner[0] != h:
         st.blk_miner = (h, block_miner(rpc, st, h))
     if st.sb_miner is None or st.sb_miner[0] != sb - cycle or st.sb_miner[1] == "?":
@@ -982,36 +1054,12 @@ def poll(rpc, st):
         st.events.append((now, "SUPERBLOCK %s mined: tracking reset, next superblock %s"
                           % (num(st.last["sb"]), num(sb)), ""))
 
-    rows = []
-    for hh, p in props.items():
-        try:
-            d = json.loads(p.get("DataString", "{}"))
-        except ValueError:
-            d = {}
-        rows.append(dict(hash=hh, name=clean(d.get("name", hh[:12])), url=clean(d.get("url", "")),
-                         created=int(p.get("CreationTime", 0) or 0), collateral=clean(p.get("CollateralHash", "")),
-                         amount=float(d.get("payment_amount", 0) or 0),
-                         addr=clean(d.get("payment_address", "")),
-                         start=int(d.get("start_epoch", 0) or 0), end=int(d.get("end_epoch", 0) or 0),
-                         abs=int(p.get("AbsoluteYesCount", 0)), yes=int(p.get("YesCount", 0)),
-                         no=int(p.get("NoCount", 0)), ab=int(p.get("AbstainCount", 0))))
-    rows.sort(key=lambda r: (-r["abs"], r["hash"]))
-
-    # multi-month proposals: payment k of n, counting superblocks inside [start, end]
-    cyc_s = cycle * TARGET_SPACING
-    for r in rows:
-        j0 = math.ceil((r["start"] - sb_epoch) / cyc_s)
-        j1 = math.floor((r["end"] - sb_epoch) / cyc_s)
-        n = max(0, j1 - j0 + 1)
-        r["npay"] = n
-        r["kpay"] = (1 - j0) if j0 <= 0 <= j1 else (0 if j0 > 0 else n)
-
     alloc = 0.0
     for r in rows:
         st.names[r["hash"]] = r["name"]
-        if r["start"] > sb_epoch:
+        if r["start"] - SB_FUDGE > sb_epoch:
             r["status"] = "later"
-        elif r["end"] < sb_epoch:
+        elif r["end"] + SB_FUDGE < sb_epoch:
             r["status"] = "ended"
         elif r["abs"] >= thr:
             if alloc + r["amount"] <= budget + 1e-8:
@@ -1029,6 +1077,8 @@ def poll(rpc, st):
             d = json.loads(t.get("DataString", "{}"))
         except ValueError:
             d = {}
+        if int(d.get("event_block_height", 0) or 0) != sb:
+            continue                   # an executed one: the node keeps it for up to a whole cycle
         phs = [x for x in str(d.get("proposal_hashes", "")).split("|") if x]
         addrs = [x for x in str(d.get("payment_addresses", "")).split("|") if x]
         amts = []
@@ -1058,6 +1108,9 @@ def poll(rpc, st):
     st.prev_status = {r["hash"]: r["status"] for r in rows}
     # vote-change events
     cur = {r["hash"]: (r["yes"], r["no"], r["ab"], r["abs"]) for r in rows}
+    was_thr = st.last["thr"] if st.last is not None else thr        # it moves with the number of enabled masternodes
+    if st.prev is not None and was_thr != thr:
+        st.events.append((now, "threshold %d → %d" % (was_thr, thr), ""))
     if st.prev is not None:
         for r in rows:
             p0 = st.prev.get(r["hash"])
@@ -1068,13 +1121,16 @@ def poll(rpc, st):
             for dv, tag in ((r["yes"] - p0[0], "Y"), (r["no"] - p0[1], "N"), (r["ab"] - p0[2], "A")):
                 if dv:
                     parts.append("%+d%s" % (dv, tag))
-            if p0[3] < thr <= r["abs"]:
+            before, after = p0[3] >= was_thr, r["abs"] >= thr
+            if after and not before:
                 fx.append(("selected" if is_marked(st, r["hash"]) else "cross", r["hash"]))
             if r["no"] > p0[1]:
                 fx.append(("novote", r["hash"]))
+            if parts or before != after:
+                word = "" if before == after else ("  PASSED the threshold %d" if after else "  fell below the threshold %d") % thr
+                st.events.append((now, "%s%s  → absY %d%s" % (" ".join(parts) + "  " if parts else "", r["name"], r["abs"], word), r["hash"]))
             if parts:
                 st.pulse[r["hash"]] = now
-                st.events.append((now, "%s  %s  → absY %d" % (" ".join(parts), r["name"], r["abs"]), r["hash"]))
         for hh in st.prev:
             if hh not in cur:
                 st.events.append((now, "proposal gone: %s" % st.names.get(hh, hh[:8]), hh))
@@ -1082,8 +1138,8 @@ def poll(rpc, st):
         if t["hash"] not in st.prev_trig:
             if st.last is not None and st.last.get("sb") == sb:
                 fx.append(("trigger", t["hash"]))
-            st.events.append((now, "TRIGGER %s for block %s: %d payments, absY %d"
-                              % (t["hash"][:8], num(t["height"]), len(t["props"]), t["abs"]), ""))
+                st.events.append((now, "TRIGGER %s for block %s: %d payments, absY %d"
+                                  % (t["hash"][:8], num(t["height"]), len(t["props"]), t["abs"]), ""))
         else:
             dv = t["abs"] - st.prev_trig[t["hash"]]
             if dv:
@@ -1178,7 +1234,7 @@ KEY_SEQ = {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down", b"[5~": "pgup
            b"[H": "home", b"OH": "home", b"[1~": "home", b"[7~": "home",
            b"[F": "end", b"OF": "end", b"[4~": "end", b"[8~": "end"}
 KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"F": "fire",
-           b"\r": "open", b"\n": "open", b" ": "open"}
+           b"\r": "open", b"\n": "open", b" ": "open", b"q": "quit", b"Q": "quit"}
 ESC_SEQ = re.compile(rb"\x1b(\[[<0-9;]*[@-~]|O[@-~])")
 MOUSE = re.compile(rb"\[<(\d+);(\d+);(\d+)M")          # a button press in the SGR form: button; column; row
 
@@ -1489,9 +1545,9 @@ def details(st, snap, r, args, paint, W, room, base):
 
 
 def footer(st, snap, args, paint, W):
-    return clip_ansi(paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
+    return clip_ansi((paint(st.note, "yellow", "b") + paint(" · ", "dim") if st.note else "") + paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
                            % (hms(snap["now"], args.utc_offset), zmq_status(st), args.interval, args.tempo_every,
-                              "" if getattr(args, "frames", False) else " · Ctrl-C quits"), "dim"), W - 1)
+                              "" if getattr(args, "frames", False) else " · q quits" if st.keys else " · Ctrl-C quits"), "dim"), W - 1)
 
 
 def finish(st, snap, args, paint, out, W, H):
@@ -1510,6 +1566,11 @@ def finish(st, snap, args, paint, out, W, H):
     return out
 
 
+def fitting(W, *texts):
+    """The first text that fits the screen, else the last one (it will be cut)."""
+    return next((t for t in texts if width(plain(t)) < W), texts[-1])
+
+
 def render(st, snap, args, paint, err=""):
     W, H = shutil.get_terminal_size((140, 45))
     off = args.utc_offset
@@ -1518,39 +1579,55 @@ def render(st, snap, args, paint, err=""):
     bt = st.bt_day
     out = []
 
-    out.append(paint("DASH GOVERNANCE LIVE", "b", "cyan")
-               + "   %s   height %s   avg block %.0f s (last 48) / %.0f s (last 576)"
-               % ((("%s (UTC%+g)   " % (hms(now, off), off)) if off else "")
-                  + time.strftime("%H:%M:%S UTC", time.gmtime(now)), num(h), st.bt, bt))
+    title = paint("DASH GOVERNANCE LIVE", "b", "cyan")
+    clock = (("%s (UTC%+g)   " % (hms(now, off), off)) if off else "") + time.strftime("%H:%M:%S UTC", time.gmtime(now))
+    out.append(fitting(W, title + "   %s   height %s   avg block %.0f s (last 48) / %.0f s (last 576)" % (clock, num(h), st.bt, bt),
+                       title + "  %s  height %s  block %.0f s" % (clock, num(h), bt),
+                       title + "  " + num(h)))
     lw = snap["win"] - h
     ls = snap["sb"] - h
-    sb_txt = "next SB %s in %s blocks (~%s, ~%s)" % (num(snap["sb"]), num(ls), dur(ls * bt),
-                                                                 time.strftime("%m-%d %H:%M", time.gmtime(now + ls * bt + off * 3600)))
+    at = lambda blocks: time.strftime("%m-%d %H:%M", time.gmtime(now + blocks * bt + off * 3600))
+    sb_txt = "next SB %s in %s blocks (~%s, ~%s)" % (num(snap["sb"]), num(ls), dur(ls * bt), at(ls))
     if lw > 0:
-        w_txt = paint("CUTOFF (trigger) %s: %d blocks, ~%s, at ~%s (recent pace ~%s)"
-                      % (num(snap["win"]), lw, dur(lw * bt), hm(now + lw * bt, off), hm(now + lw * st.bt, off)),
-                      "yellow", "b")
+        col = ("yellow", "b")
+        when = at(lw) if lw * bt > 43200 else hm(now + lw * bt, off)       # further away than half a day: with the date
+        w_txt = ("CUTOFF (trigger) %s: %s blocks, ~%s, at ~%s" % (num(snap["win"]), num(lw), dur(lw * bt), when)
+                 + (" (recent pace ~%s)" % hm(now + lw * st.bt, off) if lw * bt <= 43200 else ""),
+                 "CUTOFF in %s blocks (~%s)" % (num(lw), when), "CUTOFF -%s" % num(lw))
     else:
-        w_txt = paint("trigger window OPEN since %s (%d blocks ago)" % (num(snap["win"]), -lw), "magenta", "b")
-    out.append(sb_txt + "   " + w_txt)
-    out.append("budget %s  allocated %s  free %s   threshold %d   proposals %d   triggers %d   votes %s   run since %s UTC"
-               % (num(snap["budget"], 2), num(snap["alloc"], 2), num(snap["budget"] - snap["alloc"], 2),
-                  snap["thr"], len(snap["rows"]), len(snap["trigs"]), num(snap["votes"]), hm(st.start, 0)))
-    mtxt = []
+        col = ("magenta", "b")
+        w_txt = ("trigger window OPEN since %s (%s blocks ago)" % (num(snap["win"]), num(-lw)), "trigger window OPEN", "OPEN")
+    out.append(fitting(W, sb_txt + "   " + paint(w_txt[0], *col), sb_txt + "   " + paint(w_txt[1], *col),
+                       "SB in %s blocks (~%s)  " % (num(ls), at(ls)) + paint(w_txt[1], *col),
+                       "SB in %s  " % num(ls) + paint(w_txt[2], *col)))
+    free = snap["budget"] - snap["alloc"]
+    out.append(fitting(W, "budget %s  allocated %s  free %s   threshold %d   proposals %d   triggers %d   votes %s   run since %s UTC"
+                       % (num(snap["budget"], 2), num(snap["alloc"], 2), num(free, 2), snap["thr"], len(snap["rows"]),
+                          len(snap["trigs"]), num(snap["votes"]), hm(st.start, 0)),
+                       "budget %s  free %s   threshold %d   proposals %d   triggers %d"
+                       % (num(snap["budget"]), num(free), snap["thr"], len(snap["rows"]), len(snap["trigs"])),
+                       "threshold %d  free %s" % (snap["thr"], num(free))))
+    mtxt, short = [], []
     if st.blk_miner:
-        mtxt.append("block %s mined by %s" % (num(st.blk_miner[0]), paint(tag_text(st, st.blk_miner[1]) or "(no coinbase text)", "cyan", "b")))
+        who = paint(tag_text(st, st.blk_miner[1]) or "(no coinbase text)", "cyan", "b")
+        mtxt.append("block %s mined by %s" % (num(st.blk_miner[0]), who))
+        short.append("block by " + who)
     if st.sb_miner:
-        mtxt.append("last superblock %s mined by %s" % (num(st.sb_miner[0]), paint(tag_text(st, st.sb_miner[1]) or "(no coinbase text)", "yellow", "b")))
-    out.append("   ·   ".join(mtxt))
+        who = paint(tag_text(st, st.sb_miner[1]) or "(no coinbase text)", "yellow", "b")
+        mtxt.append("last superblock %s mined by %s" % (num(st.sb_miner[0]), who))
+        short.append("last SB by " + who)
+    out.append(fitting(W, "   ·   ".join(mtxt), " · ".join(short)))
     if st.tempo_tot:
         c1, y1, n1, c6, y6, n6 = st.tempo_tot
-        out.append("votes cast, all proposals: last 1 h %d (weighted yes %d / no %d)   last 6 h %d (yes %d / no %d)   scanned %s"
-                   % (c1, y1, n1, c6, y6, n6, hm(st.tempo_at, off))
-                   + ("   vote rate 3 h ▕%s▏" % paint(vu(st.rate), "green") if any(st.rate or ()) else ""))
+        votes = ("votes cast, all proposals: last 1 h %d (weighted yes %d / no %d)   last 6 h %d (yes %d / no %d)   scanned %s"
+                 % (c1, y1, n1, c6, y6, n6, hm(st.tempo_at, off)))
+        out.append(fitting(W, votes + ("   vote rate 3 h ▕%s▏" % paint(vu(st.rate), "green") if any(st.rate or ()) else ""), votes,
+                           "votes 1 h: %d (yes %d / no %d)   6 h: %d (yes %d / no %d)" % (c1, y1, n1, c6, y6, n6),
+                           "votes 1 h: %d  6 h: %d" % (c1, c6)))
     else:
         out.append("")
     if err:
-        out.append(paint("RPC error: " + err, "red", "b"))
+        out.append(paint(err, "red", "b"))
     if H >= 30 and W >= 100:
         out.extend(panel(st, snap, args, paint, W, lw, ls, bt, off))
     out.append(banner(st.fx_label or "◆ NEW BLOCK %s ◆" % num(h), st.anim, W, paint) if st.anim is not None else "")
@@ -1736,7 +1813,7 @@ def panel(st, snap, args, paint, W, lw, ls, bt, off):
     for i in range(3):
         lines.append("".join(paint(c[i].ljust(wd), *g[2]) for c, g, wd in zip(cols, groups, widths)))
     if lw > 0:
-        state = paint("trigger window opens in %d blocks" % lw, "yellow", "b")
+        state = paint("trigger window opens in %s blocks" % num(lw), "yellow", "b")
     else:
         state = paint("TRIGGER WINDOW OPEN", "magenta", "b")
     cyc = snap["cycle"]
@@ -1755,7 +1832,7 @@ def panel(st, snap, args, paint, W, lw, ls, bt, off):
 
 
 def zmq_status(st):
-    subs = getattr(st, "zmq", [])
+    subs = st.zmq
     if not subs:
         return "polling"
     topics = sorted({t.replace("hash", "").replace("raw", "").replace("governance", "")
@@ -1776,44 +1853,123 @@ def write_csv(path, snap):
                                                               r["amount"], r["abs"], r["yes"], r["no"], r["ab"], r["status"]))
 
 
+def find_home(st, rows, want):
+    """--highlight: take the one proposal whose hash starts with it; otherwise a note in the footer says why there is none."""
+    if not want or st.home:
+        return
+    hits = [r["hash"] for r in rows if r["hash"].startswith(want)]
+    if len(hits) != 1:
+        st.note = "--highlight %s: %s" % (want, "%d proposals start with it, give more digits" % len(hits) if hits else "no such proposal")
+        return
+    st.home, st.note = hits[0], ""
+    if not st.nav:
+        st.highlight = st.home
+
+
 def main():
     args = parse_args()
-    rpc = Rpc(args.cli)
+    if hasattr(sys.stdout, "reconfigure"):      # the view needs UTF-8, whatever the locale says
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    # The main thread draws, the node thread asks the node, so a slow node never holds up the keys. `lock` guards the
+    # state: the main thread holds it except while it waits, the node thread except while the node works.
+    lock = threading.Lock()
+    lock.acquire()
+    rpc = Rpc(args.cli, lock)
     tty = sys.stdout.isatty() and not args.once and not args.frames
     paint = Paint((sys.stdout.isatty() or args.color) and not args.no_color)
     st = State()
     st.start = time.time()
-    wake = threading.Event()
-    cues = set()
+    st.fx_256 = sys.stdout.isatty() and not args.frames
+    st.ascii_tags = args.frames
+    st.keys = tty and sys.stdin.isatty()
+    wake, keyed, resized, cue = (threading.Event() for _ in range(4))
+    cues, votes_due = set(), [False]
 
-    def on_topic(topic):
-        cues.add("votes" if "governance" in topic else "block")
-        wake.set()
+    def refresh():
+        """Ask the node once: (snapshot or None, error text)."""
+        todo = set(cues)        # what comes in from here on is for the next time
+        cues.clear()
+        cue.clear()
+        try:
+            snap = poll(rpc, st)
+            find_home(st, snap["rows"], args.highlight)
+            votes_due[0] |= "votes" in todo or snap["now"] in st.pulse.values()
+            since_scan = time.time() - st.tempo_at
+            if since_scan >= args.tempo_every or (votes_due[0] and since_scan >= 5):
+                votes_due[0] = False
+                scan_tempo(rpc, st, snap["rows"])
+        except (RuntimeError, OSError) as e:
+            return None, "RPC error: " + one_line(e)[:200]
+        except Exception as e:      # an answer that this script doesn't understand: keep the screen alive
+            return None, "can't read the node's answer: %s %s" % (type(e).__name__, one_line(e)[:160])
+        if args.csv:
+            try:
+                write_csv(args.csv, snap)
+            except OSError as e:
+                return snap, "can't write the CSV file: " + one_line(e)
+        return snap, ""
 
-    st.zmq = start_zmq(args, rpc, on_topic)
+    if args.once:
+        snap, err = refresh()
+        if snap is None:
+            sys.exit(err)
+        sys.stdout.write("\n".join(render(st, snap, args, paint, err)) + "\n")
+        return
 
-    term = []
+    saved = None
+    if st.keys:
+        import termios
+        import tty as ttymode
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
 
-    def restore(*_):
-        for undo in term:
-            undo()
-        if tty:   # Ctrl-C can land inside a screen write, where sys.stdout can't be used again: write to the descriptor
-            os.write(sys.stdout.fileno(), b"\033[0m\033[?25h\033[?1049l")
-            os._exit(0)
-        if args.frames:     # the stdin watcher is blocked in a read, and a normal exit would wait for its lock
-            os._exit(0)
-        sys.exit(0)
+    def screen(on):
+        """Take the terminal over, or give it back as it was. Straight to the descriptor: a signal can land inside a write."""
+        if not tty:
+            return
+        mouse = st.keys and not args.no_mouse
+        try:
+            if on:
+                if saved:
+                    ttymode.setcbreak(fd)
+                # the alternate screen without a cursor; report clicks and the wheel in the SGR form
+                os.write(sys.stdout.fileno(), b"\033[?1049h\033[?25l" + (b"\033[?1000h\033[?1006h" if mouse else b""))
+            else:
+                os.write(sys.stdout.fileno(), (b"\033[?1006l\033[?1000l" if mouse else b"") + b"\033[?2026l\033[0m\033[?25h\033[?1049l")
+                if saved:
+                    termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        except (OSError, termios.error if saved else OSError):      # the terminal is gone
+            pass
 
-    signal.signal(signal.SIGINT, restore)
-    signal.signal(signal.SIGTERM, restore)
-    resized = threading.Event()
+    def leave(*_):
+        screen(False)
+        os._exit(0)         # a normal exit would wait for threads that are blocked in a read
+
+    def crash():
+        """An error in this script: the terminal first, then the message."""
+        screen(False)
+        traceback.print_exc()
+        sys.stderr.flush()
+        os._exit(1)
+
+    def suspend(*_):        # Ctrl-Z: the shell gets a clean terminal, and "fg" brings the view back
+        screen(False)
+        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTSTP)
+        signal.signal(signal.SIGTSTP, suspend)
+        screen(True)
+        on_resize()
 
     def on_resize(*_):
         resized.set()
         wake.set()
 
-    if tty and hasattr(signal, "SIGWINCH"):  # --frames and --once keep a fixed size
-        signal.signal(signal.SIGWINCH, on_resize)
+    signal.signal(signal.SIGINT, leave)
+    signal.signal(signal.SIGTERM, leave)
+    if tty:     # --frames keeps a fixed size, and under nohup it keeps ignoring SIGHUP
+        for name, act in (("SIGHUP", leave), ("SIGQUIT", leave), ("SIGTSTP", suspend), ("SIGWINCH", on_resize)):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), act)
     if args.frames:  # a feed over ssh ends with its reader: stdin closes when the ssh client goes away
         def watch_stdin():
             while sys.stdin.buffer.read(4096):
@@ -1821,8 +1977,7 @@ def main():
             os._exit(0)
 
         threading.Thread(target=watch_stdin, daemon=True).start()
-    if tty:
-        sys.stdout.write("\033[?1049h\033[?25l")
+    screen(True)
 
     def show(frame):
         if tty:
@@ -1837,6 +1992,9 @@ def main():
 
     def draw(snap, err):
         """Render and show; between the list and the details the old screen falls apart first."""
+        slow = time.time() - rpc.since if rpc.since else 0
+        if slow > SLOW_S:
+            err = "the node has not answered for %d s, the numbers are from %s" % (slow, hms(snap["now"], args.utc_offset))
         frame, view = render(st, snap, args, paint, err), st.view
         if tty and shown["frame"] and view != shown["view"] and st.anim is None and not args.no_anim:
             fall(shown["frame"], frame)
@@ -1872,133 +2030,124 @@ def main():
                 sys.stdout.flush()
                 seen = grid
 
-    st.highlight = st.home = args.highlight or ""
-    st.fx_256 = sys.stdout.isatty() and not args.frames
-    st.ascii_tags = bool(getattr(args, "frames", False))
-    keyed = threading.Event()
-    if tty and sys.stdin.isatty():  # arrow keys and clicks move the selection, Enter opens it, f fires a show
-        import termios
-        import tty as ttymode
-        fd = sys.stdin.fileno()
-        saved = termios.tcgetattr(fd)
-        ttymode.setcbreak(fd)
-        term.append(lambda: termios.tcsetattr(fd, termios.TCSADRAIN, saved))
-
-        st.keys = True
-        if not args.no_mouse:
-            sys.stdout.write("\033[?1000h\033[?1006h")      # report clicks and the wheel, in the SGR form
-            term.append(lambda: os.write(sys.stdout.fileno(), b"\033[?1006l\033[?1000l"))
-
-        def keys():
-            buf = b""
-            while True:
-                more = select.select([fd], [], [], 0.1)[0] if buf else True    # a lone ESC: wait for the rest of a sequence
-                if more:
-                    data = os.read(fd, 256)
-                    if not data:
-                        return
-                    buf += data
-                names, buf = split_keys(buf, final=not more)
-                hit = False
-                for k in names:
-                    if k == "fire":
-                        if not args.no_anim:
-                            st.fx_queue.append([("show", 0)])
-                            hit = True
-                    elif st.last is not None:
-                        hit = (click(st, k[1], time.time()) if isinstance(k, tuple) else move_selection(st, st.last["rows"], k)) or hit
-                if hit:
-                    keyed.set()
-                    wake.set()
-
-        threading.Thread(target=keys, daemon=True).start()
-    demo = args.demo_fx
-
-    def pause(seconds):
-        """Sleep, but keep redrawing for the arrow keys."""
-        end = time.time() + seconds
+    def read_keys():
+        """Arrow keys and clicks move the selection, Enter opens it, f fires a show, q quits."""
+        buf = b""
         while True:
-            left = end - time.time()
-            if left <= 0:
-                return
-            if keyed.wait(left):
-                keyed.clear()
-                if st.last is not None:
-                    draw(st.last, err)
+            more = select.select([fd], [], [], 0.1)[0] if buf else True    # a lone ESC: wait for the rest of a sequence
+            if more:
+                data = os.read(fd, 256)
+                if not data:
+                    return
+                buf += data
+            names, buf = split_keys(buf, final=not more)
+            hit = False
+            for k in names:
+                if k == "quit":
+                    os.kill(os.getpid(), signal.SIGTERM)    # the main thread does it, between two writes
+                elif k == "esc" and st.anim is not None:
+                    st.skip = True
+                elif k == "fire":
+                    if not args.no_anim:
+                        st.fx_queue.append([("show", 0)])
+                        hit = True
+                elif st.last is not None:
+                    hit = (click(st, k[1], time.time()) if isinstance(k, tuple) else move_selection(st, st.last["rows"], k)) or hit
+            if hit:
+                keyed.set()
+                wake.set()
+
+    def keys():
+        try:
+            read_keys()
+        except OSError:         # the terminal is gone
+            pass
+        except Exception:
+            crash()
+
+    if st.keys:
+        threading.Thread(target=keys, daemon=True).start()
 
     def play(kinds, snap, err):
         frames = max(FX_FRAMES[k[0]] for k in kinds)
-        st.fx_kinds, st.fx_plan, st.fx_label = kinds, None, fx_label(kinds, st, snap)
+        st.fx_kinds, st.fx_plan, st.fx_label, st.skip = kinds, None, fx_label(kinds, st, snap), False
         due = time.monotonic()
         for k in range(frames):
+            if st.skip:
+                break
             st.anim = k / float(frames)
             draw(snap, err)
             due = max(due + ANIM_STEP, time.monotonic())        # an even pace, whatever a frame costs to draw
             time.sleep(due - time.monotonic() if due > time.monotonic() else 0)
         st.anim = st.fx_kinds = st.fx_plan = st.fx_label = None
 
-    while True:
-        t0 = time.time()
-        err = ""
-        try:
-            snap = poll(rpc, st)
-            votes_cue = "votes" in cues
-            cues.clear()
-            since_scan = time.time() - st.tempo_at
-            if since_scan >= args.tempo_every or (votes_cue and since_scan >= 5):
-                scan_tempo(rpc, st, snap["rows"])
-            if args.csv:
-                write_csv(args.csv, snap)
-        except Exception as e:  # keep the screen alive through RPC hiccups
-            err = str(e)[:200]
-            snap = st.last
-        if snap is None:
-            sys.stdout.write(("\033[H\033[J" if tty else "") + "waiting for dash-cli: %s\n" % err + ("\f" if args.frames else ""))
-            sys.stdout.flush()
-        else:
-            if demo and not err:
+    def on_topic(topic):        # a ZMQ message: a new block, vote or object
+        cues.add("votes" if "governance" in topic else "block")
+        cue.set()
+
+    news = []       # answers of the node thread that aren't on the screen yet
+
+    def ask_node():
+        lock.acquire()
+        st.zmq = start_zmq(args, rpc, on_topic)
+        while True:
+            t0 = time.time()
+            news.append(refresh())
+            wake.set()
+            lock.release()
+            due = t0 + args.interval
+            if votes_due[0]:            # too early for another scan: come back for it
+                due = min(due, st.tempo_at + 5)
+            if cue.wait(max(1.0, due - time.time())):
+                time.sleep(1.5)                                     # let a burst of notifications arrive
+                time.sleep(max(0.0, t0 + 3 - time.time()))          # at most one refresh per 3 s
+            lock.acquire()
+
+    def run():
+        snap, err, demo = None, "", args.demo_fx
+        while True:
+            lock.release()
+            wake.wait(None if not rpc.since else 5 if time.time() - rpc.since > SLOW_S else SLOW_S + 1)
+            lock.acquire()
+            wake.clear()
+            keyed.clear()
+            if resized.is_set():
+                time.sleep(0.05)        # let a drag settle; later resizes set the flag again
+                resized.clear()
+                sys.stdout.write("\033[2J")
+            fresh = bool(news)
+            while news:
+                got, err = news.pop(0)
+                snap = got or snap
+            if snap is None:
+                if err or tty:
+                    show(["waiting for dash-cli: " + err.replace("RPC error: ", "", 1) if err else "asking the node…"])
+                continue
+            if demo and fresh and not err:
                 if args.demo_miner:     # demo only: show this miner tag for the newest block and the last superblock
                     st.miners[snap["h"]] = st.miners[snap["sb"] - snap["cycle"]] = args.demo_miner
                     st.blk_miner = (snap["h"], args.demo_miner)
                     st.sb_miner = (snap["sb"] - snap["cycle"], args.demo_miner)
+                if tty:
+                    draw(snap, err)     # finding the last c2pool block can take some seconds
                 st.fx_queue[:0] = demo_queue(demo, st, snap, rpc, args.demo_novote, args.demo_cross)
                 demo = None
             queue, st.fx_queue = st.fx_queue, []
-            if queue and (tty or args.frames) and not args.no_anim and not err:
+            if queue and (tty or args.frames) and not args.no_anim:
                 if not st.rowpos:
                     render(st, snap, args, paint, err)  # lay the rows out once so fountains know where to start
                 for kinds in queue:
                     play(kinds, snap, err)
             draw(snap, err)
-        if args.once:
-            break
-        # wait for the next poll, or refresh early on a ZMQ cue (new block, vote or object)
-        deadline = t0 + args.interval
-        while time.time() < deadline:
-            if wake.wait(max(0.0, deadline - time.time())):
-                wake.clear()
-                if keyed.is_set():
-                    keyed.clear()
-                    if st.last is not None:
-                        queue, st.fx_queue = st.fx_queue, []
-                        for kinds in queue:
-                            play(kinds, st.last, err)
-                        draw(st.last, err)
-                    if not cues and not resized.is_set():
-                        continue
-                if resized.is_set():
-                    resized.clear()
-                    time.sleep(0.05)  # let a drag settle; later resizes set the flag again
-                    if st.last is not None:
-                        sys.stdout.write("\033[2J")
-                        draw(st.last, err)
-                    if not cues:
-                        continue
-                if not cues:        # a key pressed during a pause was drawn there already
-                    continue
-                pause(1.5)  # let a burst of notifications arrive
-                pause(max(0.0, t0 + 3 - time.time()))  # at most one refresh per 3 s
-                break
+
+    threading.Thread(target=ask_node, daemon=True).start()
+    wake.set()
+    try:
+        run()
+    except BrokenPipeError:     # the reader has gone
+        os._exit(0)
+    except Exception:
+        crash()
 
 
 if __name__ == "__main__":
