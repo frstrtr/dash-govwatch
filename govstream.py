@@ -34,9 +34,9 @@ BG = "0x0D1117"
 # layer name -> font colour
 LAYERS = {
     "text": "0xC9D1D9", "white": "0xFFFFFF", "dim": "0x6E7681", "red": "0xF85149",
-    "green": "0x3FB950", "yellow": "0xD29922", "magenta": "0xD2A8FF", "cyan": "0x39C5CF",
+    "green": "0x3FB950", "yellow": "0xD29922", "magenta": "0xD2A8FF", "cyan": "0x39C5CF", "blue": "0x58A6FF",
 }
-SGR_COLOR = {"31": "red", "32": "green", "33": "yellow", "35": "magenta", "36": "cyan"}
+SGR_COLOR = {"31": "red", "32": "green", "33": "yellow", "34": "blue", "35": "magenta", "36": "cyan", "37": "white"}
 ANSI = re.compile(r"\x1b\[([0-9;]*)m")
 # Glyphs that span the full line box, appended off-screen (x > frame width) to every line.
 # drawtext (ffmpeg 6.1) stops drawing at the first empty line, and equal line boxes keep
@@ -48,26 +48,53 @@ FEED = {}
 MUSIC_EXT = (".xm", ".s3m", ".mod", ".it", ".ogg", ".mp3", ".wav", ".flac")
 
 
-def music_input(args):
-    """ffmpeg input args for the music loop (tracker modules play through libopenmpt)."""
-    path = os.path.expanduser(args.music)
+RATE = 44100
+SECOND = RATE * 4                   # bytes: 16-bit stereo
+
+
+def music_files(path):
+    path = os.path.expanduser(path)
     if os.path.isdir(path):
-        files = sorted(os.path.join(path, f) for f in os.listdir(path) if f.lower().endswith(MUSIC_EXT))
-    else:
-        files = [path] if os.path.isfile(path) else []
-    if not files:
-        print("music: none found at %s, streaming silence" % path, file=sys.stderr)
-        return ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
-    print("music: %s" % ", ".join(os.path.basename(f) for f in files), file=sys.stderr)
-    if len(files) == 1:
-        return ["-re", "-stream_loop", "-1", "-i", files[0]]
-    work = args.work_dir or "/dev/shm/govstream"
-    os.makedirs(work, exist_ok=True)
-    lst = os.path.join(work, "playlist.txt")
-    with open(lst, "w") as f:
-        for p in files:
-            f.write("file '%s'\n" % p.replace("'", "'\\''"))
-    return ["-re", "-stream_loop", "-1", "-f", "concat", "-safe", "0", "-i", lst]
+        return sorted(os.path.join(path, f) for f in os.listdir(path) if f.lower().endswith(MUSIC_EXT))
+    return [path] if os.path.isfile(path) else []
+
+
+def pump_music(args, pipe):
+    """Play the music into the video encoder's stdin as plain PCM, round after round.
+
+    Each file gets its own decoder (tracker modules through libopenmpt), so formats can be
+    mixed, a file that can't be played is skipped, and files added to the folder join at the
+    next round. Nothing to play = silence."""
+    shown, bad = None, set()
+    try:
+        while True:
+            files = music_files(args.music)
+            if files != shown:
+                shown = files
+                print("music: %s" % (", ".join(os.path.basename(f) for f in files)
+                                     or "none found at %s, streaming silence" % os.path.expanduser(args.music)),
+                      file=sys.stderr, flush=True)
+            played = 0
+            for path in files:
+                dec = subprocess.Popen(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "quiet", "-i", "file:" + path,
+                                        "-map", "0:a:0", "-f", "s16le", "-ar", str(RATE), "-ac", "2", "pipe:1"],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+                n = 0
+                while True:
+                    chunk = dec.stdout.read(16384)
+                    if not chunk:
+                        break
+                    pipe.write(chunk)
+                    n += len(chunk)
+                dec.wait()
+                if not n and path not in bad:
+                    bad.add(path)
+                    print("music: can't play %s, skipped" % os.path.basename(path), file=sys.stderr, flush=True)
+                played += n
+            if played < SECOND:
+                pipe.write(bytes(SECOND))
+    except (OSError, ValueError):   # the encoder has ended
+        pass
 
 
 def parse_args():
@@ -93,7 +120,7 @@ def parse_args():
                     help="monospaced TTF font")
     ap.add_argument("--music", default="~/.config/govstream/music",
                     help="music file or folder played in a loop (.xm .s3m .mod .it .ogg .mp3 .wav .flac); "
-                         "none found = silence. chiptune.py writes an original track")
+                         "formats can be mixed; none found = silence. chiptune.py writes an original track")
     ap.add_argument("--music-volume", default="0.5", help="music volume factor (default 0.5)")
     ap.add_argument("--work-dir", default="", help="where the text layers live (default: /dev/shm/govstream)")
     args = ap.parse_args(argv)
@@ -179,12 +206,46 @@ def frames(args):
                 frame, buf = buf.split(b"\f", 1)
                 yield frame.decode("utf-8", "replace")
         proc.wait()
+        if FEED.get("stop"):
+            return
         print(time.strftime("%H:%M:%S"), "view feed ended (rc %s); restarting in 15 s" % proc.returncode,
               file=sys.stderr, flush=True)
         time.sleep(15)
 
 
+class Stop(Exception):
+    pass
+
+
+def on_signal(*_):
+    for sig in (signal.SIGINT, signal.SIGTERM):     # one is enough, the clean-up must not be cut short
+        signal.signal(sig, signal.SIG_IGN)
+    raise Stop
+
+
+def end_encoder(proc, wait=10):
+    """Let ffmpeg close the output; never leave it behind, even when it hangs."""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(wait)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def relay_log(pipe, key):
+    """ffmpeg's messages without the stream key (it prints the full URL in errors) and two harmless notes."""
+    for line in pipe:
+        line = line.decode("utf-8", "replace")
+        if "Guessed Channel Layout" in line or "Thread message queue blocking" in line:
+            continue
+        sys.stderr.write(line.replace(key, "<key>") if key else line)
+        sys.stderr.flush()
+
+
 def stop_feed():
+    FEED["stop"] = True
     p = FEED.get("proc")
     if p and p.poll() is None:
         p.stdin.close()
@@ -212,6 +273,7 @@ def main():
         stop_feed()
         print(out, flush=True)
         return
+    key = ""
     if args.mode == "youtube":
         with open(os.path.expanduser(args.key_file)) as f:
             key = f.read().strip()
@@ -226,27 +288,32 @@ def main():
             write_layers(parse(frame), args.work_dir)
 
     threading.Thread(target=refresher, daemon=True).start()
-    audio = music_input(args)
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-re",
+    # The sound comes from this script through a pipe: when the script ends in any way, the pipe
+    # closes and -shortest ends the stream too.
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", "-re",
            "-f", "lavfi", "-i", "color=c=%s:s=%dx%d:r=%d" % (BG, W, H, args.fps),
-           ] + audio + [
-           "-vf", vfilter(args), "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-threads", "2",
+           "-thread_queue_size", "64", "-f", "s16le", "-ar", str(RATE), "-ac", "2", "-i", "pipe:0", "-shortest",
+           "-map", "0:v", "-map", "1:a", "-vf", vfilter(args), "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-threads", "2",
            "-pix_fmt", "yuv420p", "-g", str(args.fps * 2),
            "-b:v", args.bitrate, "-maxrate", args.bitrate, "-bufsize", str(2 * int(args.bitrate.rstrip("k"))) + "k",
-           "-af", "volume=%s,aresample=44100" % args.music_volume, "-ac", "2",
-           "-c:a", "aac", "-b:a", "96k", "-ar", "44100"] + dest
-    proc = subprocess.Popen(cmd)
-
-    def stop(*_):
-        stop_feed()
-        proc.terminate()
-        os._exit(0)
-
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-    rc = proc.wait()
+           "-af", "volume=%s" % args.music_volume,
+           "-c:a", "aac", "-b:a", "96k"] + dest
+    # its own session: Ctrl-C reaches this script only, which then ends ffmpeg once and cleanly
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    log = threading.Thread(target=relay_log, args=(proc.stderr, key), daemon=True)
+    log.start()
+    try:
+        signal.signal(signal.SIGINT, on_signal)
+        signal.signal(signal.SIGTERM, on_signal)
+        threading.Thread(target=pump_music, args=(args, proc.stdin), daemon=True).start()
+        rc = proc.wait()
+    except Stop:
+        rc = 0
     stop_feed()
-    sys.exit(rc)
+    end_encoder(proc)
+    log.join(2)                      # the last messages
+    sys.stderr.flush()
+    os._exit(rc if rc >= 0 else 1)   # the feed and music threads may still be blocked on a pipe
 
 
 if __name__ == "__main__":
