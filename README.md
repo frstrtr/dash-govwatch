@@ -9,7 +9,7 @@ masternode / evonode votes.
 
 [![A block mined by c2pool: the snake eats c2pool, then the view comes back with fireworks](docs/demo-c2pool.gif)](docs/demo.mp4)
 
-▶ [Full demo video, 57 s with music](docs/demo.mp4): every animation in turn, then the keys and the details of a proposal, recorded in a terminal on a live mainnet node.
+▶ [Full demo video, 53 s with music](docs/demo.mp4): every animation in turn, then the keys and the details of a proposal, recorded in a terminal on a live mainnet node.
 The events in the demo are replayed, not real, and so are the miner tags (`--demo-miner`).
 
 - **Read-only.** It only runs `dash-cli` queries (`getblockcount`, `getblockhash`,
