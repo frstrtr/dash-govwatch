@@ -15,6 +15,12 @@ It never votes and never writes to the node. Python standard library only.
 
 Times are UTC; --utc-offset H adds a local clock next to it.
 
+Keys
+  Up / Down (k / j)   select another proposal; the table scrolls with the selection
+  PgUp / PgDn         a page at a time;  Home / End: the first / last proposal
+  Esc                 back to the --highlight proposal and the top of the table
+  f                   fire a show
+
 Columns
   absY    yes minus no, weighted (an evonode vote counts 4); this is what funds
   run     change of absY since the script started ("run since" in the header)
@@ -38,6 +44,7 @@ import unicodedata
 import math
 import re
 import os
+import select
 import shlex
 import shutil
 import signal
@@ -359,7 +366,12 @@ class State:
         self.fx_plan = None
         self.fx_label = None
         self.rowpos = {}      # proposal hash -> (screen row, threshold column) from the last render
-        self.highlight = ""
+        self.highlight = ""   # the selected proposal: a hash prefix from --highlight, or a full hash picked with the keys
+        self.home = ""        # the --highlight proposal, where Esc returns
+        self.nav = False      # the keys moved the selection: the table is a scrolling window
+        self.top = 0          # first row of that window
+        self.page = 10        # rows in it at the last render
+        self.keys = False     # the arrow keys work here (shown as a hint)
         self.fx_256 = False   # 256-colour fireworks on a terminal; the stream feed keeps the basic colours
         self.prev_status = {}
 
@@ -950,7 +962,7 @@ def poll(rpc, st):
     for r in rows:                     # a proposal entering the leading trigger is a crossing too
         was = st.prev_status.get(r["hash"])
         if r["status"] == "IN-TRIG" and was is not None and was != "IN-TRIG" and st.last is not None and st.last.get("sb") == sb:
-            fx.append(("selected" if (st.highlight and r["hash"].startswith(st.highlight)) else "cross", r["hash"]))
+            fx.append(("selected" if is_marked(st, r["hash"]) else "cross", r["hash"]))
     st.prev_status = {r["hash"]: r["status"] for r in rows}
     # vote-change events
     cur = {r["hash"]: (r["yes"], r["no"], r["ab"], r["abs"]) for r in rows}
@@ -965,7 +977,7 @@ def poll(rpc, st):
                 if dv:
                     parts.append("%+d%s" % (dv, tag))
             if p0[3] < thr <= r["abs"]:
-                fx.append(("selected" if (st.highlight and r["hash"].startswith(st.highlight)) else "cross", r["hash"]))
+                fx.append(("selected" if is_marked(st, r["hash"]) else "cross", r["hash"]))
             if r["no"] > p0[1]:
                 fx.append(("novote", r["hash"]))
             if parts:
@@ -1057,6 +1069,76 @@ def scan_tempo(rpc, st, rows):
     st.tempo_at = now
 
 
+def is_marked(st, h):
+    """The selected proposal and the --highlight one both get the biggest show."""
+    return any(x and h.startswith(x) for x in (st.highlight, st.home))
+
+
+KEY_SEQ = {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down", b"[5~": "pgup", b"[6~": "pgdn",
+           b"[H": "home", b"OH": "home", b"[1~": "home", b"[7~": "home",
+           b"[F": "end", b"OF": "end", b"[4~": "end", b"[8~": "end"}
+KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"F": "fire"}
+ESC_SEQ = re.compile(rb"\x1b(\[[0-9;]*[@-~]|O[@-~])")
+
+
+def split_keys(buf, final=False):
+    """Terminal input -> (key names, bytes to keep). A lone ESC is the Esc key only when `final`: no more bytes came."""
+    out = []
+    while buf:
+        if buf[:1] == b"\x1b":
+            m = ESC_SEQ.match(buf)
+            if m:
+                if m.group(1) in KEY_SEQ:
+                    out.append(KEY_SEQ[m.group(1)])
+                buf = buf[m.end():]
+                continue
+            if not final and re.fullmatch(rb"\x1b(\[[0-9;]*|O)?", buf):
+                break                                    # the rest of the sequence is still on its way
+            out.append("esc")
+            buf = buf[1:]
+            continue
+        if buf[:1] in KEY_CHR:
+            out.append(KEY_CHR[buf[:1]])
+        buf = buf[1:]
+    return out, buf
+
+
+def move_selection(st, rows, key):
+    """Apply one navigation key to the selection. True when it changed something."""
+    if key == "esc":
+        changed = st.nav
+        st.highlight, st.nav, st.top = st.home, False, 0
+        return changed
+    if not rows or key not in ("up", "down", "pgup", "pgdn", "home", "end"):
+        return False
+    cur = next((i for i, r in enumerate(rows) if st.highlight and r["hash"].startswith(st.highlight)), None)
+    last = len(rows) - 1
+    if key in ("home", "end"):
+        new = 0 if key == "home" else last
+    elif cur is None:                                    # nothing selected yet: start at the edge the key points from
+        new = 0 if key in ("down", "pgdn") else min(last, st.top + st.page - 1)
+    else:
+        step = {"up": -1, "down": 1, "pgup": -st.page, "pgdn": st.page}[key]
+        new = max(0, min(last, cur + step))
+    st.highlight, st.nav = rows[new]["hash"], True
+    return True
+
+
+def visible_rows(st, rows, n):
+    """The rows to draw. Until a key is used: the first n, with the highlighted one kept in view at the bottom."""
+    n = max(1, n)
+    st.page = n
+    sel = next((i for i, r in enumerate(rows) if st.highlight and r["hash"].startswith(st.highlight)), None)
+    if not st.nav:
+        if sel is not None and sel >= n:
+            return rows[:n - 1] + [rows[sel]]
+        return rows[:n]
+    if sel is not None:                                  # scroll just enough to keep the selection in the window
+        st.top = min(sel, max(st.top, sel - n + 1))
+    st.top = max(0, min(st.top, len(rows) - n))
+    return rows[st.top:st.top + n]
+
+
 def render(st, snap, args, paint, err=""):
     W, H = shutil.get_terminal_size((140, 45))
     off = args.utc_offset
@@ -1125,12 +1207,12 @@ def render(st, snap, args, paint, err=""):
         trig_lines.append("")
         trig_lines.append(paint("TRIGGERS for superblock %s (leading first)" % num(snap["sb"]), "magenta", "b"))
         for i, t in enumerate(snap["trigs"][:3]):
-            ours = any(p.startswith(args.highlight) for p in t["props"]) if args.highlight else False
+            ours = any(p.startswith(st.highlight) for p in t["props"]) if st.highlight else False
             trig_lines.append("  %d) %s  absY %d (yes %d / no %d)  poll %s  pays %d, %s DASH%s"
                               % (i + 1, t["hash"][:8], t["abs"], t["yes"], t["no"], signed(t["dpoll"]),
                                  len(t["props"]), num(t["total"], 2),
                                  ("   " + paint("highlighted proposal INCLUDED", "green", "b")) if ours else
-                                 (("   " + paint("highlighted proposal NOT included", "red", "b")) if args.highlight else "")))
+                                 (("   " + paint("highlighted proposal NOT included", "red", "b")) if st.highlight else "")))
             names = ", ".join(st.names.get(p, p[:8]) for p in t["props"])
             trig_lines.append("     " + trunc(names, W - 6))
 
@@ -1138,16 +1220,15 @@ def render(st, snap, args, paint, err=""):
     room = H - len(out) - 1 - len(trig_lines) - (ev_min + 2) - 1
     maxrows = args.rows if args.rows else max(5, room)
     rows = snap["rows"]
-    shown = rows[:maxrows]
-    if args.highlight and not any(r["hash"].startswith(args.highlight) for r in shown):
-        hl = [r for r in rows if r["hash"].startswith(args.highlight)]
-        shown = shown[:max(0, maxrows - 1)] + hl
+    shown = visible_rows(st, rows, maxrows)
+    st.rowpos.clear()           # only the rows on screen can carry a show
 
     epic = paint.on and st.fx_256
     hl_name = (EPIC["name"],) if epic else ("magenta", "b")
     for r in shown:
         i = rows.index(r) + 1
-        hl = bool(args.highlight) and r["hash"].startswith(args.highlight)
+        hl = bool(st.highlight) and r["hash"].startswith(st.highlight)
+        home = not hl and bool(st.home) and r["hash"].startswith(st.home)
         s = r["status"]
         tp = st.tempo.get(r["hash"])
         dim = s in ("later", "ended")
@@ -1164,7 +1245,10 @@ def render(st, snap, args, paint, err=""):
         if hl and epic:
             sc = (EPIC["ok"],) if s in ("FUND", "IN-TRIG") else ((EPIC["text"],) if dim else (EPIC["warn"],))
             base, fill, track, thr_s, trend_s = [(EPIC[k],) for k in ("text", "fill", "track", "thr", "trend")]
-        elif hl:
+        elif home and epic:     # another row is selected: the --highlight row stays purple, without the background
+            sc = (EPIC["ok"],) if s in ("FUND", "IN-TRIG") else ((EPIC["name"],) if dim else (EPIC["warn"],))
+            base, fill, track, thr_s, trend_s = [(EPIC[k],) for k in ("name", "track", "track", "thr", "track")]
+        elif hl or home:
             base, fill, track, trend_s = ("magenta", "b"), ("magenta", "b"), ("magenta",), ("magenta",)
         name = paint("%-*s" % (name_w, trunc(r["name"], name_w)), *base)
         pays = "%d/%d" % (r["kpay"], r["npay"]) if r.get("npay", 1) > 1 else "·"
@@ -1176,7 +1260,7 @@ def render(st, snap, args, paint, err=""):
         ns = ("yellow", "b") if age < FRESH_S else (("yellow",) if age < RECENT_S else base)
         line = paint(("▶%2d " if hl else "%3d ") % i, *(base if hl else ())) + name + paint(nums, *ns)
         if tempo_cols:
-            line += " %8s %8s" % (yn(tp[0], tp[1]) if tp else "…", yn(tp[2], tp[3]) if tp else "…")
+            line += paint(" %8s %8s" % (yn(tp[0], tp[1]) if tp else "…", yn(tp[2], tp[3]) if tp else "…"), *(base if home else ()))
         line += " " + paint("%-9s" % s, *sc) + " "
         st.rowpos[r["hash"]] = (len(out), len(plain(line)) + (min(bar_w - 1, int(round(snap["thr"] / scale * bar_w))) if bar_w else 0))
         if bar_w:
@@ -1198,9 +1282,12 @@ def render(st, snap, args, paint, err=""):
             cells += [(" ", "")] * (W - 1 - len(cells))
             line = line_of([(ch, EPIC["row"] + ";" + (code or EPIC["text"])) for ch, code in cells])
         out.append(line)
-    hidden = len(rows) - len(shown)
-    if hidden > 0:
-        out.append(paint("    … %d more proposals below (use --rows or a taller terminal)" % hidden, "dim"))
+    if len(rows) > len(shown) or st.keys:
+        first = st.top if st.nav else 0
+        above, below = first, len(rows) - len(shown) - first
+        more = " · ".join(x for x in ("▲ %d more above" % above if above > 0 else "", "▼ %d more below" % below if below > 0 else "") if x)
+        hint = "↑/↓ select, PgUp/PgDn page" + (", Esc back" if st.nav else "") if st.keys else "use --rows or a taller terminal"
+        out.append(paint(trunc("    " + (more + "   " if more else "") + "(" + hint + ")", W - 1), "dim"))
 
     out.extend(trig_lines)
 
@@ -1211,7 +1298,7 @@ def render(st, snap, args, paint, err=""):
         out.append(paint("CHANGES SEEN THIS SESSION (newest first, since %s)" % hm(st.start, off), "b"))
         take = evs[:max(2, room // 2 - 1)]
         for ts, txt, hh in take:
-            styled = paint(txt, *hl_name) if (args.highlight and hh.startswith(args.highlight)) else txt
+            styled = paint(txt, *hl_name) if (st.highlight and hh.startswith(st.highlight)) else txt
             out.append("  %s  %s" % (hm(ts, off), styled))
         room -= len(take) + 1
     out.append(paint("LATEST VOTES on the network (time signed in the vote, +Nm = ahead of this clock; list refreshes with the %d s scan)"
@@ -1222,7 +1309,7 @@ def render(st, snap, args, paint, err=""):
         kind = "evonode" if w >= 4 else "masternode"
         oc = paint("%-7s" % outc, *(("green",) if outc == "yes" else (("red",) if outc == "no" else ("dim",))))
         nm = st.names.get(hh, hh[:8])
-        nm = paint(nm, *hl_name) if (args.highlight and hh.startswith(args.highlight)) else nm
+        nm = paint(nm, *hl_name) if (st.highlight and hh.startswith(st.highlight)) else nm
         # A voter may sign a time ahead of ours (Dash Core accepts up to 1 h); mark it instead of showing it as plain.
         ahead = int(t - now) // 60
         tt = "%-12s" % (hm(t, off) + (" (+%dm)" % ahead if ahead >= 1 else ""))
@@ -1235,9 +1322,9 @@ def render(st, snap, args, paint, err=""):
             vl = paint(plain(vl), "dim")
         out.append(" " + vl)
     out = [clip_ansi(l, W - 1) for l in out[:max(1, H - 1)]]
-    out.append(paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
+    out.append(clip_ansi(paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
                      % (hms(now, off), zmq_status(st), args.interval, args.tempo_every,
-                        "" if getattr(args, "frames", False) else " · Ctrl-C quits"), "dim"))
+                        "" if getattr(args, "frames", False) else " · Ctrl-C quits"), "dim"), W - 1))
     if st.anim is not None and st.fx_kinds:
         if st.fx_plan is None:
             st.fx_plan = plan_fx(st.fx_kinds, st, W, len(out), repr(st.fx_kinds))
@@ -1255,7 +1342,7 @@ def panel(st, snap, args, paint, W, lw, ls, bt, off):
     now = snap["now"]
     eta = time.strftime("%H:%M", time.gmtime(now + ls * bt + off * 3600))
     groups = [("blocks to SB", str(max(0, ls)), ("b",)), ("SB ETA" + (" UTC%+g" % off if off else " UTC"), eta, ("b",))]
-    hlr = [r for r in snap["rows"] if args.highlight and r["hash"].startswith(args.highlight)]
+    hlr = [r for r in snap["rows"] if st.highlight and r["hash"].startswith(st.highlight)]
     if hlr:
         r = hlr[0]
         ok = r["abs"] >= snap["thr"]
@@ -1331,9 +1418,9 @@ def main():
     def restore(*_):
         for undo in term:
             undo()
-        if tty:
-            sys.stdout.write("\033[?25h\033[?1049l")
-            sys.stdout.flush()
+        if tty:   # Ctrl-C can land inside a screen write, where sys.stdout can't be used again: write to the descriptor
+            os.write(sys.stdout.fileno(), b"\033[0m\033[?25h\033[?1049l")
+            os._exit(0)
         sys.exit(0)
 
     signal.signal(signal.SIGINT, restore)
@@ -1365,11 +1452,11 @@ def main():
             sys.stdout.write("\f")
         sys.stdout.flush()
 
-    st.highlight = args.highlight or ""
+    st.highlight = st.home = args.highlight or ""
     st.fx_256 = sys.stdout.isatty() and not args.frames
     st.ascii_tags = bool(getattr(args, "frames", False))
     keyed = threading.Event()
-    if tty and sys.stdin.isatty() and not args.no_anim:  # key f fires a show on demand
+    if tty and sys.stdin.isatty():  # arrow keys move the selection, f fires a show
         import termios
         import tty as ttymode
         fd = sys.stdin.fileno()
@@ -1377,18 +1464,44 @@ def main():
         ttymode.setcbreak(fd)
         term.append(lambda: termios.tcsetattr(fd, termios.TCSADRAIN, saved))
 
+        st.keys = True
+
         def keys():
+            buf = b""
             while True:
-                ch = os.read(fd, 1)
-                if not ch:
-                    return
-                if ch in (b"f", b"F"):
-                    st.fx_queue.append([("show", 0)])
+                more = select.select([fd], [], [], 0.1)[0] if buf else True    # a lone ESC: wait for the rest of a sequence
+                if more:
+                    data = os.read(fd, 256)
+                    if not data:
+                        return
+                    buf += data
+                names, buf = split_keys(buf, final=not more)
+                hit = False
+                for k in names:
+                    if k == "fire":
+                        if not args.no_anim:
+                            st.fx_queue.append([("show", 0)])
+                            hit = True
+                    elif st.last is not None:
+                        hit = move_selection(st, st.last["rows"], k) or hit
+                if hit:
                     keyed.set()
                     wake.set()
 
         threading.Thread(target=keys, daemon=True).start()
     demo = args.demo_fx
+
+    def pause(seconds):
+        """Sleep, but keep redrawing for the arrow keys."""
+        end = time.time() + seconds
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return
+            if keyed.wait(left):
+                keyed.clear()
+                if st.last is not None:
+                    show(render(st, st.last, args, paint, err))
 
     def play(kinds, snap, err):
         frames = max(FX_FRAMES[k[0]] for k in kinds)
@@ -1462,8 +1575,10 @@ def main():
                         show(render(st, st.last, args, paint, err))
                     if not cues:
                         continue
-                time.sleep(1.5)  # let a burst of notifications arrive
-                time.sleep(max(0.0, t0 + 3 - time.time()))  # at most one refresh per 3 s
+                if not cues:        # a key pressed during a pause was drawn there already
+                    continue
+                pause(1.5)  # let a burst of notifications arrive
+                pause(max(0.0, t0 + 3 - time.time()))  # at most one refresh per 3 s
                 break
 
 

@@ -71,9 +71,23 @@ python3 govwatch.py --demo-fx all --demo-novote DCG --demo-cross pshenmic --demo
 python3 govwatch.py --no-anim                          # no animations
 ```
 
-While it runs, `f` fires a show on demand. The view follows terminal resizes at
+While it runs, `f` fires a show on demand (see [Keys](#keys)). The view follows terminal resizes at
 once; on narrow terminals the trend column goes first, then poll and 1h/6h, then
 the big digits.
+
+## Keys
+
+| Key | What it does |
+|---|---|
+| `↑` / `↓` (or `k` / `j`) | select another proposal; the table scrolls with the selection, so proposals below the screen come into view |
+| `PgUp` / `PgDn` | move a page at a time |
+| `Home` / `End` | jump to the first / last proposal |
+| `Esc` | back to the `--highlight` proposal and the top of the table |
+| `f` | fire a show |
+
+The big digits, the trigger line ("INCLUDED" / "NOT included") and the purple marks follow
+the selection. The `--highlight` proposal keeps its purple numbers, bar and trend while another
+row is selected, and both get the biggest show when they pass the threshold.
 
 ## Real-time updates (ZMQ)
 
