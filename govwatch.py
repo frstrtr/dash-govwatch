@@ -72,6 +72,7 @@ ANIM_FRAMES = 14   # new-block animation: frames and seconds per frame
 ANIM_STEP = 0.11
 # fireworks: frames per event; the biggest event in a refresh sets the length
 FX_FRAMES = {"block": 16, "cross": 24, "deadline": 32, "trigger": 32, "show": 40, "selected": 44, "superblock": 64, "c2pool": 96, "novote": 30}
+FALL_FRAMES, DRAW_FRAMES, FALL_STEP = 18, 8, 0.045   # between the list and the details: letters fall, the new view is drawn
 SNAKE_RAMP = (118, 46, 40, 34, 28, 22)   # head to tail, 256 colours
 SNAKE_A, SNAKE_B, SNAKE_C = 0.08, 0.80, 0.97   # view dims until A, the game runs until B, view is back by C
 # 256-colour ramps, bright to dark: particles fade along them as they fall
@@ -386,6 +387,7 @@ class State:
         self.detail = False   # Enter or Space opened the selected proposal in place of the table
         self.lines = {}       # screen row -> proposal hash in the table drawn last, for the mouse
         self.clicked = (None, 0.0)   # (hash, time) of the last click on a row
+        self.view = False     # the last frame showed the details
         self.fx_256 = False   # 256-colour fireworks on a terminal; the stream feed keeps the basic colours
         self.prev_status = {}
 
@@ -782,6 +784,45 @@ def overlay(out, plan, p, paint, W, c256=False):
                     row.extend([(" ", "")] * (c + 1 - len(row)))
                 row[c] = (ch, fx_code(col, lvl, c256) if paint.on else "")
     return [line_of(g) for g in grid]
+
+
+def plan_fall(frame, rng):
+    """The letters of a screen by column, the lowest first: (row, char, codes, when it lets go)."""
+    cols = {}
+    for r in range(len(frame) - 1, -1, -1):
+        for c, (ch, code) in enumerate(cells_of(frame[r])):
+            if ch != " " or "48;" in code:
+                cols.setdefault(c, []).append((r, ch, code, rng.random() ** 1.5 * 0.45))
+    return cols
+
+
+def fall_fx(cols, p, W, H):
+    """The letters let go one by one, fall faster and faster and pile up at the bottom, as in the old DOS virus."""
+    grid = [[(" ", "")] * W for _ in range(H)]
+    for c, letters in cols.items():
+        floor = H
+        for r, ch, code, t0 in letters:
+            if p > t0:
+                r += int(H * ((p - t0) / 0.5) ** 2)
+            floor = min(r, floor - 1)           # what is below stops it
+            if 0 <= floor and c < W:
+                grid[floor][c] = (ch, code)
+    return [line_of(row) for row in grid]
+
+
+def draw_fx(old, new, q, W, color):
+    """The new view is written over the old screen from the top, with a cursor."""
+    H = len(old)
+    row, part = divmod(q * H, 1)
+    out = []
+    for r in range(H):
+        line = new[r] if r < len(new) else ""
+        if r == int(row):
+            a, b, k = cells_of(line), cells_of(old[r]), int(part * W)
+            a = (a + [(" ", "")] * W)[:k] + [("█", "1;97" if color else "")]
+            line = line_of(a + b[len(a):])
+        out.append(old[r] if r > row else line)
+    return out
 
 
 def flash(out, plan, p, kinds, W, c256):
@@ -1485,13 +1526,14 @@ def render(st, snap, args, paint, err=""):
         out.extend(panel(st, snap, args, paint, W, lw, ls, bt, off))
     out.append(banner(st.fx_label or "◆ NEW BLOCK %s ◆" % num(h), st.anim, W, paint) if st.anim is not None else "")
 
-    if st.detail:
+    st.view = bool(st.detail)
+    if st.view:
         sel = next((r for r in snap["rows"] if st.highlight and r["hash"].startswith(st.highlight)), None)
         if sel is not None:
             st.rowpos.clear()
             out.extend(details(st, snap, sel, args, paint, W, max(1, H - 1 - len(out)), len(out)))
             return finish(st, snap, args, paint, out, W, H)
-        st.detail = False       # it is gone from the node's list: back to the table
+        st.detail = st.view = False     # it is gone from the node's list: back to the table
 
     name_w, tempo_cols, poll_col, spark_w = layout(W)
     fixed = 4 + name_w + (48 if poll_col else 42) + (18 if tempo_cols else 0) + 11
@@ -1719,6 +1761,8 @@ def main():
         if tty:   # Ctrl-C can land inside a screen write, where sys.stdout can't be used again: write to the descriptor
             os.write(sys.stdout.fileno(), b"\033[0m\033[?25h\033[?1049l")
             os._exit(0)
+        if args.frames:     # the stdin watcher is blocked in a read, and a normal exit would wait for its lock
+            os._exit(0)
         sys.exit(0)
 
     signal.signal(signal.SIGINT, restore)
@@ -1749,6 +1793,28 @@ def main():
         if args.frames:
             sys.stdout.write("\f")
         sys.stdout.flush()
+
+    shown = {"frame": None, "view": False}
+
+    def draw(snap, err):
+        """Render and show; between the list and the details the old screen falls apart first."""
+        frame, view = render(st, snap, args, paint, err), st.view
+        if tty and shown["frame"] and view != shown["view"] and st.anim is None and not args.no_anim:
+            fall(shown["frame"], frame)
+        show(frame)
+        shown.update(frame=frame, view=view)
+
+    def fall(old, new):
+        H, W = max(len(old), len(new)), max(len(plain(l)) for l in old + new)
+        cols = plan_fall(old, random)
+        for k in range(1, FALL_FRAMES + DRAW_FRAMES):
+            if k <= FALL_FRAMES:
+                heap = step = fall_fx(cols, k / float(FALL_FRAMES), W, H)
+            else:
+                step = draw_fx(heap, new, (k - FALL_FRAMES) / float(DRAW_FRAMES), W, paint.on)
+            show(step)
+            if keyed.wait(FALL_STEP) or resized.is_set():     # a key or a resize: straight to the new view
+                return
 
     st.highlight = st.home = args.highlight or ""
     st.fx_256 = sys.stdout.isatty() and not args.frames
@@ -1802,14 +1868,14 @@ def main():
             if keyed.wait(left):
                 keyed.clear()
                 if st.last is not None:
-                    show(render(st, st.last, args, paint, err))
+                    draw(st.last, err)
 
     def play(kinds, snap, err):
         frames = max(FX_FRAMES[k[0]] for k in kinds)
         st.fx_kinds, st.fx_plan, st.fx_label = kinds, None, fx_label(kinds, st, snap)
         for k in range(frames):
             st.anim = k / float(frames)
-            show(render(st, snap, args, paint, err))
+            draw(snap, err)
             time.sleep(ANIM_STEP)
         st.anim = st.fx_kinds = st.fx_plan = st.fx_label = None
 
@@ -1829,7 +1895,8 @@ def main():
             err = str(e)[:200]
             snap = st.last
         if snap is None:
-            sys.stdout.write(("\033[H\033[J" if tty else "") + "waiting for dash-cli: %s\n" % err)
+            sys.stdout.write(("\033[H\033[J" if tty else "") + "waiting for dash-cli: %s\n" % err + ("\f" if args.frames else ""))
+            sys.stdout.flush()
         else:
             if demo and not err:
                 if args.demo_miner:     # demo only: show this miner tag for the newest block and the last superblock
@@ -1844,14 +1911,7 @@ def main():
                     render(st, snap, args, paint, err)  # lay the rows out once so fountains know where to start
                 for kinds in queue:
                     play(kinds, snap, err)
-            frame = render(st, snap, args, paint, err)
-            if tty:
-                sys.stdout.write("\033[H" + "\n".join(l + "\033[K" for l in frame) + "\033[J")
-            else:
-                sys.stdout.write("\n".join(frame) + "\n")
-        if args.frames:
-            sys.stdout.write("\f")
-        sys.stdout.flush()
+            draw(snap, err)
         if args.once:
             break
         # wait for the next poll, or refresh early on a ZMQ cue (new block, vote or object)
@@ -1865,7 +1925,7 @@ def main():
                         queue, st.fx_queue = st.fx_queue, []
                         for kinds in queue:
                             play(kinds, st.last, err)
-                        show(render(st, st.last, args, paint, err))
+                        draw(st.last, err)
                     if not cues and not resized.is_set():
                         continue
                 if resized.is_set():
@@ -1873,7 +1933,7 @@ def main():
                     time.sleep(0.05)  # let a drag settle; later resizes set the flag again
                     if st.last is not None:
                         sys.stdout.write("\033[2J")
-                        show(render(st, st.last, args, paint, err))
+                        draw(st.last, err)
                     if not cues:
                         continue
                 if not cues:        # a key pressed during a pause was drawn there already
