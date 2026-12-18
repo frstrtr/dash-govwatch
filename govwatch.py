@@ -97,6 +97,10 @@ def parse_args():
                     help="play a small, a big and the biggest show once at start (same as --demo-fx sizes)")
     ap.add_argument("--demo-novote", default="", metavar="TEXT",
                     help="in the demo, the No-vote pac-man runs on the first proposal whose name contains TEXT")
+    ap.add_argument("--demo-cross", default="", metavar="TEXT",
+                    help="in the demo, the threshold shows run on the proposals whose names contain TEXT")
+    ap.add_argument("--demo-miner", default="", metavar="TAG",
+                    help="in the demo, show TAG as the miner of the newest block and the last superblock (simulated)")
     ap.add_argument("--demo-fx", choices=["block", "novote", "cross", "selected", "trigger", "deadline", "superblock", "c2pool", "show", "sizes", "all"],
                     help="play this event's fireworks once at start (all = each in turn), then run normally")
     ap.add_argument("--zmq", default="auto",
@@ -750,12 +754,15 @@ def last_c2pool_block(rpc, st, h, back=300):
     return h
 
 
-def demo_queue(kind, st, snap, rpc=None, novote=""):
+def demo_queue(kind, st, snap, rpc=None, novote="", cross=""):
     rows = snap["rows"]
     sel = next((r["hash"] for r in rows if st.highlight and r["hash"].startswith(st.highlight)), None)
     near = next((r["hash"] for r in rows if r["status"].startswith("short")), rows[0]["hash"] if rows else "")
     trig = snap["trigs"][0]["hash"] if snap["trigs"] else "0" * 8
     nv = next((r["hash"] for r in rows if novote and novote.lower() in r["name"].lower()), sel or near)
+    picks = [r["hash"] for r in rows if cross and cross.lower() in r["name"].lower()]
+    if picks:                          # the threshold shows run on these proposals instead
+        near, sel = picks[0], picks[1] if len(picks) > 1 else picks[0]
     c2 = last_c2pool_block(rpc, st, snap["h"]) if (rpc and kind in ("c2pool", "all")) else snap["h"]
     one = {"c2pool": [("c2pool", c2)], "novote": [("novote", nv)],
            "trigger": [("trigger", trig)], "show": [("show", 0)], "block": [("block", snap["h"])], "cross": [("cross", near)], "selected": [("selected", sel or near)],
@@ -1354,7 +1361,11 @@ def main():
             sys.stdout.write(("\033[H\033[J" if tty else "") + "waiting for dash-cli: %s\n" % err)
         else:
             if demo and not err:
-                st.fx_queue[:0] = demo_queue(demo, st, snap, rpc, args.demo_novote)
+                if args.demo_miner:     # demo only: show this miner tag for the newest block and the last superblock
+                    st.miners[snap["h"]] = st.miners[snap["sb"] - snap["cycle"]] = args.demo_miner
+                    st.blk_miner = (snap["h"], args.demo_miner)
+                    st.sb_miner = (snap["sb"] - snap["cycle"], args.demo_miner)
+                st.fx_queue[:0] = demo_queue(demo, st, snap, rpc, args.demo_novote, args.demo_cross)
                 demo = None
             queue, st.fx_queue = st.fx_queue, []
             if queue and (tty or args.frames) and not args.no_anim and not err:
