@@ -8,8 +8,10 @@
 
 Pulse waves, arpeggios, square and triangle basses and noise drums: the sound of the home
 computers and consoles of the 1980s. The tunes are composed for this project (MIT, like the
-rest of the repo), except the march: The Liberty Bell by John Philip Sousa, 1893, is in the
-public domain, and the 8-bit arrangement is ours. Every tune loops without a gap.
+rest of the repo), except three classics in the public domain, in 8-bit arrangements of ours:
+The Liberty Bell by John Philip Sousa (1893), In the Hall of the Mountain King by Edvard Grieg
+(1875) and the Toccata and Fugue in D minor, BWV 565, by Johann Sebastian Bach. Every tune loops
+without a gap.
 """
 import functools
 import math
@@ -133,8 +135,10 @@ def render_theme():
 # Notes: name, octave, "." and the length in steps ("Bb4.2"), "r" = rest, "|" = bar line.
 # Chords: one per bar, "/" splits a bar in two halves.
 # bass: a text like the lead, or one bar of (interval above the root, length) pairs.
-# comp: "arp" = held 50 Hz arpeggio, "broken" = plucked chord tones, "pah" = off-beat stabs.
-# drums: one bar of steps for kick, snare and hat.
+# comp: "arp" = held 50 Hz arpeggio, "broken" = plucked chord tones, "pah" = off-beat stabs,
+#       "organ" = held chord.
+# drums: one bar for kick, snare and hat; a line shorter than the bar has longer steps.
+# A part may have its own bpm, comp, duty and echo; gate < 1 makes the short notes staccato.
 
 MARCH_A = """
 B4.2 B4.1 B4.1 A#4.1 B4.1 | G5.2 D5.1 D5.2 B4.1 | C5.2 C5.1 C5.2 D5.1 | E5.5 D5.1 |
@@ -151,6 +155,82 @@ F3.2 r.1 C3.2 r.1 | F3.2 r.1 A3.2 r.1 | Bb3.2 r.1 C4.2 r.1 | F3.2 r.1 C3.2 r.1 |
 E3.2 r.1 C3.2 r.1 | F3.2 r.1 D3.2 r.1 | G3.2 r.1 G3.2 r.1 | C3.2 r.1 C4.2 r.1 |
 Bb3.3 Bb3.3 | A3.3 A3.3 | D3.3 Bb3.3 | A3.3 A3.3 | Bb3.3 Bb2.3 | C3.3 C3.3 | E3.3 C3.3 | F3.2 C3.1 F3.2 r.1 |"""
 MARCH_CHORDS_B = "F | F | Bb/C7 | F | C7 | F/Dm | C/G7 | C7 | Bb | A5 | Dm/Gm | A5 | Gm | F | C7 | F"
+
+def octave(text, n):
+    """The same notes n octaves higher."""
+    return re.sub(r"([A-G][#b]?)(\d)\.", lambda m: "%s%d." % (m.group(1), int(m.group(2)) + n), text)
+
+
+KING_A = """
+B3.2 C#4.2 D4.2 E4.2 F#4.2 D4.2 F#4.4 | E#4.2 C#4.2 E#4.4 E4.2 C4.2 E4.4 |
+B3.2 C#4.2 D4.2 E4.2 F#4.2 D4.2 F#4.2 B4.2 | A4.2 F#4.2 D4.2 F#4.2 A4.8"""
+KING_B = """
+F#4.2 G#4.2 A#4.2 B4.2 C#5.2 A#4.2 C#5.4 | D5.2 A#4.2 D5.4 C#5.2 A#4.2 C#5.4 |
+F#4.2 G#4.2 A#4.2 B4.2 C#5.2 A#4.2 C#5.4 | D5.2 A#4.2 D5.4 C#5.8"""
+KING_BASS_A = "B1.4 F#2.4 B1.4 F#2.4 | B1.4 F#2.4 B1.4 F#2.4 | B1.4 F#2.4 B1.4 F#2.4 | D2.4 A2.4 D2.4 A2.4"
+KING_BASS_B = "F#2.4 C#3.4 F#2.4 C#3.4 | D2.4 A#2.4 F#2.4 C#3.4 | F#2.4 C#3.4 F#2.4 C#3.4 | D2.4 A#2.4 F#2.4 C#3.4"
+KING_RUN_A = "B1.2 A2.2 G2.2 F#2.2 B1.2 A2.2 G2.2 F#2.2 |" * 3 + "D2.2 C#3.2 B2.2 A2.2 D2.2 C#3.2 B2.2 A2.2"
+KING_RUN_B = "F#2.2 E3.2 D3.2 C#3.2 F#2.2 E3.2 D3.2 C#3.2 | D2.2 C#3.2 D3.2 E3.2 F#2.2 E3.2 D3.2 C#3.2 |" * 2
+KING_CHORDS_A, KING_CHORDS_B = "Bm | B5 | Bm | D", "F# | D+/F# | F# | D+/F#"
+
+
+def king(a, bpm, up, drums, run=False, **more):
+    """Eight bars of the theme, in B minor or in F sharp; every round is faster than the one before."""
+    lead, chords = (KING_A, KING_CHORDS_A) if a else (KING_B, KING_CHORDS_B)
+    bass = (KING_RUN_A if a else KING_RUN_B.rstrip("| ")) if run else (KING_BASS_A if a else KING_BASS_B)
+    return dict(chords=chords, lead=lead, bass=bass, bpm=bpm, up=up, drums=drums, repeat=2, **more)
+
+
+FUGUE_BASS = """
+r.96 | r.96 | r.48 F3.12 F#3.12 G3.12 C3.12 | Bb2.12 A2.12 Bb2.12 C3.12 D3.12 F#2.12 G2.12 A2.12 |
+Bb2.12 A2.12 Bb2.12 F#2.12 G2.6 G3.6 G2.6 G3.6 D3.6 G3.6 D3.6 G3.6 |
+C3.6 Eb3.6 C3.6 Eb3.6 C3.6 Eb3.6 C3.6 Eb3.6 C3.6 F3.6 C3.6 F3.6 C3.6 F3.6 C3.6 F3.6 |
+Bb2.6 D3.6 Bb2.6 D3.6 Bb2.6 D3.6 Bb2.6 D3.6 Bb2.6 Eb3.6 Bb2.6 Eb3.6 Bb2.6 Eb3.6 Bb2.6 Eb3.6 |
+A2.6 C#3.6 A2.6 C#3.6 A2.6 C#3.6 A2.6 C#3.6 F2.6 D3.6 F2.6 D3.6 F2.6 D3.6 F2.6 D3.6 |
+E2.6 Bb2.6 E2.6 Bb2.6 E2.6 Bb2.6 E2.6 Bb2.6 D2.6 A2.6 D2.6 A2.6 D2.6 A2.6 D2.6 A2.6 |
+E2.6 G2.6 E2.6 G2.6 E2.6 G2.6 E2.6 G2.6 F2.12 E2.12 D2.12 G2.12 |
+F2.12 E2.12 F2.12 C#2.12 D2.12 C#2.12 D2.12 E2.12 | F2.12 E2.12 F2.12 C#2.12 D2.24 F2.24 |
+G2.24 r.24 C2.24 E2.24 | F2.24 r.24 Bb1.24 D2.24 | E2.24 r.24 A1.24 C#2.24 |
+D2.24 r.12 F2.12 Bb2.12 Bb2.12 A2.12 A2.12 | G2.24 r.12 A2.12 Bb2.12 Bb2.12 A2.12 A2.12 | G#2.24 r.24 A2.48"""
+FUGUE = """
+r.54 A4.6 G4.6 A4.6 F4.6 A4.6 E4.6 A4.6 |
+D4.6 A4.6 C#4.6 A4.6 D4.6 A4.6 E4.6 A4.6 F4.6 A4.6 A3.6 A4.6 B3.6 A4.6 C#4.6 A4.6 |
+D4.6 A4.6 C#4.6 A4.6 D4.6 A4.6 E4.6 A4.6 F4.6 D5.6 C5.6 D5.6 Bb4.6 D5.6 A4.6 D5.6 |
+G4.6 D5.6 F#4.6 D5.6 G4.6 D5.6 A4.6 D5.6 Bb4.6 D5.6 D4.6 D5.6 E4.6 D5.6 F#4.6 D5.6 |
+G4.6 D5.6 F#4.6 D5.6 G4.6 D5.6 A4.6 D5.6 Bb4.12 D5.12 Bb4.12 D5.12 |
+Eb5.12 G4.12 Eb5.12 G4.12 C5.12 A4.12 C5.12 A4.12 | D5.12 F4.12 D5.12 F4.12 Bb4.12 G4.12 Bb4.12 G4.12 |
+C#5.12 E4.12 C#5.12 E4.12 A4.12 F4.12 A4.12 F4.12 | G4.12 C#4.12 G4.12 C#4.12 F4.12 D4.12 F4.12 D4.12 |
+E4.12 Bb3.12 E4.12 Bb3.12 r.6 A5.6 G5.6 A5.6 F5.6 A5.6 E5.6 A5.6 |
+D5.6 A5.6 C#5.6 A5.6 D5.6 A5.6 E5.6 A5.6 F5.6 A5.6 A4.6 A5.6 B4.6 A5.6 C#5.6 A5.6 |
+D5.6 A5.6 C#5.6 A5.6 D5.6 A5.6 E5.6 A5.6 F5.6 A5.6 E5.6 A5.6 D5.6 A5.6 C5.6 A5.6 |
+Bb4.6 A5.6 C5.6 A5.6 D5.6 G5.6 Bb4.6 G5.6 E5.6 G5.6 D5.6 G5.6 C5.6 G5.6 Bb4.6 G5.6 |
+A4.6 G5.6 Bb4.6 G5.6 C5.6 F5.6 A4.6 F5.6 D5.6 F5.6 C5.6 F5.6 Bb4.6 F5.6 A4.6 F5.6 |
+G4.6 F5.6 A4.6 F5.6 Bb4.6 E5.6 G4.6 E5.6 C#5.6 E5.6 Bb4.6 E5.6 A4.6 E5.6 G4.6 E5.6 |
+F4.6 E5.6 G4.6 E5.6 A4.6 D5.6 F4.6 D5.6 E4.6 E5.6 E4.6 E5.6 F4.6 D5.6 F4.6 D5.6 |
+Bb4.6 C#5.6 Bb4.6 C#5.6 A4.6 D5.6 F4.6 D5.6 E4.6 E5.6 E4.6 E5.6 F4.6 D5.6 F4.6 D5.6 |
+r.6 D5.6 C#5.6 D5.6 B4.6 D5.6 C#5.6 B4.6 C#5.48"""
+
+
+def turn(a, b, c, d, e):
+    """Half a bar of the prestissimo: the figure a b c three times, then two sixteenths."""
+    return "{0}.4 {1}.4 {2}.4 {0}.4 {1}.4 {2}.4 {0}.4 {1}.4 {2}.4 {3}.6 {4}.6".format(a, b, c, d, e)
+
+
+TOCCATA_RISE = (turn("D4", "E4", "C#4", "D4", "E4") + " " + turn("F4", "G4", "E4", "F4", "G4") + " | "
+                "A4.4 Bb4.4 G4.4 A4.4 Bb4.4 G4.4 A4.4 Bb4.4 G4.4 A4.40 r.14 ")
+TOCCATA_FALL = " ".join("{0}.4 {1}.4 {2}.4 {0}.4 {1}.4 {2}.4{3}".format(*x) for x in (
+    ("G5", "Bb5", "E5", ""), ("F5", "A5", "D5", ""), ("E5", "G5", "C5", ""), ("D5", "F5", "Bb4", " |"),
+    ("C5", "E5", "A4", ""), ("Bb4", "D5", "G4", ""), ("A4", "C5", "F4", ""), ("G4", "Bb4", "E4", " |"),
+    ("F4", "A4", "D4", ""), ("E4", "G4", "C#4", "")))
+TOCCATA_RUN = """
+F5.6 G5.6 A5.6 F5.6 G5.6 A5.6 Bb5.6 G5.6 A5.6 F5.6 G5.6 E5.6 F5.6 D5.6 E5.6 C#5.6 |
+D5.6 A4.6 Bb4.6 G4.6 A4.6 F4.6 G4.6 E4.6 F4.6 D4.6 G4.6 E4.6 F4.6 D4.6 E4.6 C#4.6 |
+D4.6 A3.6 Bb3.6 G3.6 A3.6 F3.6 G3.6 E3.6 F3.6 D3.6 G3.6 E3.6 F3.6 D3.6 E3.6 C#3.6"""
+TOCCATA_OPEN = """
+A5.3 G5.3 A5.30 r.6 G5.3 F5.3 E5.3 D5.3 C#5.6 D5.24 r.12 |
+A4.3 G4.3 A4.30 r.6 E4.6 F4.6 C#4.6 D4.24 r.12 |
+A3.3 G3.3 A3.30 r.6 G3.3 F3.3 E3.3 D3.3 C#3.6 D3.24 r.12"""
+NO_DRUMS = ("....", "....", "....")
 
 SONGS = {
     "liberty-bell": dict(
@@ -170,6 +250,42 @@ SONGS = {
             dict(chords=MARCH_CHORDS_B, lead=MARCH_B % "D4.1", bass=MARCH_BASS_B, drums=("x..x..", "..x..x", "......")),
             dict(chords=MARCH_CHORDS_B, lead=MARCH_B % "r.1", bass=MARCH_BASS_B, up=12, harmony=True,
                  drums=("x..x..", "..x.xx", ".x..x."), squelch=True),
+        ]),
+    "mountain-king": dict(
+        about="In the Hall of the Mountain King by Edvard Grieg (1875, public domain): slow, then ever faster",
+        bpm=126, beat=4, bar=16, comp="pah", pah=(4, 2), duty=0.25, lead_vol=0.15, bass_vol=0.20, bass_duty=0.5,
+        gate=0.6, echo=False,
+        parts=[
+            king(True, 126, 0, NO_DRUMS, comp=""),
+            king(False, 144, 0, ("....", "....", "..x...x...x...x.")),
+            king(True, 168, 12, ("x.......x.......", "....x.......x...", "..x...x...x...x.")),
+            king(False, 192, 12, ("x...x...x...x...", "....x.......x...", "..x...x...x...x."), run=True, harmony=True),
+            king(True, 216, 12, ("x...x...x...x...", "..x...x...x...x.", "x.x.x.x.x.x.x.x."), run=True, harmony=True),
+            dict(chords="Bm | F#/Bm", bpm=224, up=12, harmony=True, bass="B1.4 F#2.4 B1.4 F#2.4 | F#2.4 F#2.4 B1.8",
+                 lead="B3.2 C#4.2 D4.2 E4.2 F#4.2 D4.2 F#4.2 B4.2 | A#4.2 F#4.2 A#4.2 C#5.2 B4.8",
+                 drums=("x...x...x...x...", "..x...x...x...x.", "x.x.x.x.x.x.x.x.")),
+            dict(chords="Bm/r | Bm/r", bpm=224, up=12, harmony=True, bass="r.4 B1.4 r.8 | r.4 B1.4 r.8",
+                 lead="r.1 G#4.1 A4.1 A#4.1 B4.4 r.8 | r.1 G#4.1 A4.1 A#4.1 B4.4 r.8",
+                 drums=("....x...........", "....x...........", "....x...........")),
+        ]),
+    "toccata": dict(
+        about="Toccata and Fugue in D minor, BWV 565, by Johann Sebastian Bach (public domain)",
+        bpm=92, beat=24, bar=96, comp="organ", duty=0.5, lead_vol=0.15, bass_vol=0.15, bass_duty=0.25, bass_decay=1.5,
+        parts=[
+            dict(chords="r | r | r | C#o | C#o/D", drums=NO_DRUMS,
+                 lead=TOCCATA_OPEN + " | C#4.6 E4.6 G4.6 Bb4.6 C#5.6 E5.66 | E5.24 D5.48 r.18 C#4.6",
+                 bass=octave(TOCCATA_OPEN, -1) + " | D2.96 | D2.96"),
+            dict(chords="r | r | r | r | r | r | r/C#o | Dm/r", drums=NO_DRUMS,
+                 lead=TOCCATA_RISE + "C#5.6 | " + octave(TOCCATA_RISE, 1) + "A5.6 | " + TOCCATA_FALL + " G4.48 | "
+                      "F4.36 r.6 A4.6 D5.6 E5.6 F5.6 D5.6 E5.6 F5.6 G5.6 E5.6",
+                 bass=octave(TOCCATA_RISE, -1) + "C#4.6 | " + TOCCATA_RISE + "A4.6 | " + octave(TOCCATA_FALL, -1)
+                      + " D2.48 | D2.36 r.60"),
+            dict(chords="Dm | Dm | Dm", comp="", lead=TOCCATA_RUN, bass=" | ".join(["A2.12 " * 8] * 2) + " | " + "A2.12 " * 8,
+                 drums=("x...x...x...x...", "................", "..x...x...x...x.")),
+            dict(chords="Dm/r | Dm | Dm/Gm | Gm | Gm | Cm/F | Bb/Eb | A7/Dm | C#o/Dm | C#o/r | Dm | Dm | Gm/C7 | F/Bb | "
+                        "Em/A7 | Dm/Bb | Gm/Bb | r/A", comp="arp",
+                 lead="D3.48 r.6" + FUGUE.strip()[len("r.54"):], bass=FUGUE_BASS,
+                 drums=("x.....x.x.......", "....x.......x...", "..x...x...x...x.")),
         ]),
     "silent-corridor": dict(
         about="a night patrol: low pulse, long shadows",
@@ -234,7 +350,7 @@ SONGS = {
 }
 
 PITCH = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
-QUALITY = {"": (0, 4, 7), "m": (0, 3, 7), "7": (0, 4, 7, 10), "5": (0, 7, 12)}
+QUALITY = {"": (0, 4, 7), "m": (0, 3, 7), "7": (0, 4, 7, 10), "5": (0, 7, 12), "o": (0, 3, 6, 9), "+": (0, 4, 8)}
 
 
 def pitch_class(name):
@@ -277,21 +393,25 @@ def parse_chords(text, bar):
 
 def render_song(song):
     bar = song["bar"]
-    step = SR * 60 // song["bpm"] // song["beat"]
-    parts = [(p, k) for p in song["parts"] for k in range(p.get("repeat", 1))]
-    sizes = [len(p["chords"].split("|")) * bar for p, _ in parts]
-    mix = [0.0] * (sum(sizes) * step)
+    parts = []                                          # (part, pass number, first sample, samples per step, steps)
+    total = 0
+    for p in song["parts"]:
+        step = SR * 60 // p.get("bpm", song["bpm"]) // song["beat"]
+        for k in range(p.get("repeat", 1)):
+            size = len(p["chords"].split("|")) * bar
+            parts.append((p, k, total, step, size))
+            total += size * step
+    mix = [0.0] * total
     rng = random.Random(song["bpm"])
     snares = [noise(int(SR * 0.10), 0.20, rng, False) for _ in range(4)]
     hats = [noise(int(SR * 0.025), 0.09, rng, True) for _ in range(4)]
-    t0 = 0
-    for (p, again), size in zip(parts, sizes):
+    tr = song.get("transpose", 0)
+    for p, again, start, step, size in parts:
         chords = parse_chords(p["chords"], bar)
         at = lambda t: chords[t * 2 // bar]             # chord at a step of this part
-        tr = song.get("transpose", 0)
 
         def play(t, length, freqs, *how):
-            add(mix, (t0 + t) * step, tone(length, freqs, *how))
+            add(mix, start + t * step, tone(length, freqs, *how))
 
         # bass
         if isinstance(p["bass"], str):
@@ -303,21 +423,26 @@ def render_song(song):
                     if iv is not None:
                         bass.append((t, ln, 33 + (at(t)[0] - 9) % 12 + iv))     # root between A1 and G#2
                     t += ln
+        fade = song.get("bass_decay", 4.0 if song["bass_duty"] else 1.5)
         for t, ln, n in bass:
-            play(t, ln * step - 300, (hz(n),), song["bass_vol"], song["bass_duty"], 4.0 if song["bass_duty"] else 1.5)
+            play(t, ln * step - 300, (hz(n),), song["bass_vol"], song["bass_duty"], fade)
         # chords
         comp = p.get("comp", song["comp"])
+        late, short = song.get("pah", (2, 1))
         for t in range(0, size, bar // 2):
             ch = at(t)
             if not ch:
                 continue
             if comp == "arp":
                 play(t, bar // 2 * step, tuple(hz(n + 12) for n in ch[:3]), 0.07, 0.125)
+            elif comp == "organ":
+                for n in ch:
+                    play(t, bar // 2 * step - 300, (hz(n),), 0.06, 0.5, 0.8)
             elif comp == "broken":
                 for k in range(0, bar // 2):
                     play(t + k, step - 60, (hz(ch[(0, 1, 2, 1)[k % 4] % len(ch)] + 12),), 0.08, 0.125, 9.0)
             elif comp == "pah":
-                play(t + 2, step - 300, tuple(hz(n + 12) for n in ch[-3:]), 0.11, 0.125, 5.0)
+                play(t + late, short * step - 300, tuple(hz(n + 12) for n in ch[-3:]), 0.11, 0.125, 5.0)
         # lead, with an echo and a second voice on the later passes
         full = again or p.get("up")
         vol = song.get("lead_vol", 0.13)
@@ -326,22 +451,24 @@ def render_song(song):
                 continue
             n += tr + p.get("up", 0)
             length = ln * step - 300
+            if ln < bar // 2:
+                length = int(length * song.get("gate", 1))
             play(t, length, (hz(n),), vol, song["duty"], 1.5, 0.006)
-            if full and bar == 16:
+            if full and bar == 16 and song.get("echo", True):
                 play(t + 3, length, (hz(n),), vol * 0.3, song["duty"], 1.5, 0.006)
             if full and p.get("harmony") and at(t):
                 below = max(c + 12 * o for c in at(t) for o in range(-2, 4) if c + 12 * o <= n - 3)
                 play(t, length, (hz(below),), vol * 0.5, 0.5, 1.5)
         # drums
         for line, hits in zip(p["drums"], ([kick()], snares, hats)):
-            for t in range(size):
-                if line[t % bar] == "x":
-                    add(mix, (t0 + t) * step, hits[t % len(hits)])
+            wide = bar // len(line)                     # steps per character
+            for t in range(0, size, wide):
+                if line[t // wide % len(line)] == "x":
+                    add(mix, start + t * step, hits[t % len(hits)])
         if p.get("squelch"):                            # a raspberry on the very last beat
             n = int(step * 1.6)
-            add(mix, (t0 + size - 2) * step, [0.5 * a * (1 if (i * (95 - 45 * i / n) / SR) % 1 < 0.3 else -0.6)
-                                              for i, a in enumerate(tone(n, (63.0, 41.0), 0.5, 0.5, 2.0))])
-        t0 += size
+            add(mix, start + (size - 2) * step, [0.5 * a * (1 if (i * (95 - 45 * i / n) / SR) % 1 < 0.3 else -0.6)
+                                                 for i, a in enumerate(tone(n, (63.0, 41.0), 0.5, 0.5, 2.0))])
     level = math.sqrt(sum(x * x for x in mix) / len(mix))
     return [x * LOUDNESS / level for x in mix]
 

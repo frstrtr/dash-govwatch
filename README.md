@@ -165,7 +165,7 @@ tracker modules (`.xm`, `.s3m`, `.mod`, `.it`), `.ogg`, `.mp3`, `.wav` and `.fla
 that can't be played is skipped, and tracks added while the stream runs join at the next
 round. With nothing in the folder the stream is silent.
 
-`chiptune.py` writes six looping 8-bit tunes, free to use (MIT):
+`chiptune.py` writes eight looping 8-bit tunes, free to use (MIT):
 
 ```sh
 python3 chiptune.py ~/.config/govstream/music/                     # all of them
@@ -176,13 +176,15 @@ python3 chiptune.py ~/.config/govstream/music/march.wav liberty-bell   # one
 |---|---|
 | `govwatch-theme` | the keygen-style theme |
 | `liberty-bell` | *The Liberty Bell* by John Philip Sousa (1893, public domain), in our 8-bit arrangement |
+| `mountain-king` | *In the Hall of the Mountain King* by Edvard Grieg (1875, public domain): slow, then ever faster |
+| `toccata` | *Toccata and Fugue in D minor*, BWV 565, by Johann Sebastian Bach (public domain): the opening and the fugue's first entries |
 | `silent-corridor` | a night patrol: low pulse, long shadows |
 | `moonlit-rampart` | a gothic chase along the castle wall |
 | `ember-wings` | a firebird over old temples: Japanese scale, then the climb |
 | `zero-sector` | full speed through the last sector |
 
-Apart from the march, the tunes are original compositions in the sound of 1980s home
-computers and consoles; none of them quotes a game.
+The notes of the three classics were checked against public-domain scores. The other tunes are
+original compositions in the sound of 1980s home computers and consoles; none of them quotes a game.
 
 ### Background
 
