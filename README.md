@@ -86,8 +86,8 @@ the big digits.
 | `f` | fire a show |
 
 The big digits, the trigger line ("INCLUDED" / "NOT included") and the purple marks follow
-the selection. The `--highlight` proposal keeps a purple name while another row is selected,
-and both get the biggest show when they pass the threshold.
+the selection. The `--highlight` proposal keeps its purple numbers, bar and trend while another
+row is selected, and both get the biggest show when they pass the threshold.
 
 ## Real-time updates (ZMQ)
 

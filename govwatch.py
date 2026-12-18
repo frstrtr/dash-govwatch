@@ -1228,6 +1228,7 @@ def render(st, snap, args, paint, err=""):
     for r in shown:
         i = rows.index(r) + 1
         hl = bool(st.highlight) and r["hash"].startswith(st.highlight)
+        home = not hl and bool(st.home) and r["hash"].startswith(st.home)
         s = r["status"]
         tp = st.tempo.get(r["hash"])
         dim = s in ("later", "ended")
@@ -1244,10 +1245,12 @@ def render(st, snap, args, paint, err=""):
         if hl and epic:
             sc = (EPIC["ok"],) if s in ("FUND", "IN-TRIG") else ((EPIC["text"],) if dim else (EPIC["warn"],))
             base, fill, track, thr_s, trend_s = [(EPIC[k],) for k in ("text", "fill", "track", "thr", "trend")]
-        elif hl:
+        elif home and epic:     # another row is selected: the --highlight row stays purple, without the background
+            sc = (EPIC["ok"],) if s in ("FUND", "IN-TRIG") else ((EPIC["name"],) if dim else (EPIC["warn"],))
+            base, fill, track, thr_s, trend_s = [(EPIC[k],) for k in ("name", "track", "track", "thr", "track")]
+        elif hl or home:
             base, fill, track, trend_s = ("magenta", "b"), ("magenta", "b"), ("magenta",), ("magenta",)
-        home = not hl and bool(st.home) and r["hash"].startswith(st.home)    # the --highlight row keeps a purple name
-        name = paint("%-*s" % (name_w, trunc(r["name"], name_w)), *(hl_name if home else base))
+        name = paint("%-*s" % (name_w, trunc(r["name"], name_w)), *base)
         pays = "%d/%d" % (r["kpay"], r["npay"]) if r.get("npay", 1) > 1 else "·"
         nums = " %8s %5s %5d %5d %4d %3d %5s" % ("%.2f" % r["amount"] if r["amount"] < 100000 else "%.0f" % r["amount"],
                                              pays, r["abs"], r["yes"], r["no"], r["ab"], signed(r["drun"]))
@@ -1257,7 +1260,7 @@ def render(st, snap, args, paint, err=""):
         ns = ("yellow", "b") if age < FRESH_S else (("yellow",) if age < RECENT_S else base)
         line = paint(("▶%2d " if hl else "%3d ") % i, *(base if hl else ())) + name + paint(nums, *ns)
         if tempo_cols:
-            line += " %8s %8s" % (yn(tp[0], tp[1]) if tp else "…", yn(tp[2], tp[3]) if tp else "…")
+            line += paint(" %8s %8s" % (yn(tp[0], tp[1]) if tp else "…", yn(tp[2], tp[3]) if tp else "…"), *(base if home else ()))
         line += " " + paint("%-9s" % s, *sc) + " "
         st.rowpos[r["hash"]] = (len(out), len(plain(line)) + (min(bar_w - 1, int(round(snap["thr"] / scale * bar_w))) if bar_w else 0))
         if bar_w:
