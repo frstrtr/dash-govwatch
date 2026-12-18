@@ -9,7 +9,7 @@ masternode / evonode votes.
 
 [![A block mined by c2pool: the snake eats c2pool, then the view comes back with fireworks](docs/demo-c2pool.gif)](docs/demo.mp4)
 
-▶ [Full demo video, 40 s with music](docs/demo.mp4): every animation in turn, recorded from the stream renderer on a live mainnet node.
+▶ [Full demo video, 53 s with music](docs/demo.mp4): every animation in turn, then the keys and the details of a proposal, recorded in a terminal on a live mainnet node.
 The events in the demo are replayed, not real, and so are the miner tags (`--demo-miner`).
 
 - **Read-only.** It only runs `dash-cli` queries (`getblockcount`, `getblockhash`,
@@ -22,6 +22,12 @@ The events in the demo are replayed, not real, and so are the miner tags (`--dem
   and Dash Core 24.0.7).
 - **Optional video stream.** `govstream.py` renders the same view in colour and
   sends it to YouTube Live (or any RTMP ingest) with ffmpeg.
+
+## Setting it up
+
+- [docs/DEPLOY.md](docs/DEPLOY.md): every variant step by step (terminal, instant updates, video file,
+  live stream, background service, music), each with a check, and what to do when something is wrong
+- [docs/agent-prompt.md](docs/agent-prompt.md): a prompt for an AI agent that deploys the variants you choose
 
 ## Terminal view
 
@@ -82,12 +88,35 @@ the big digits.
 | `↑` / `↓` (or `k` / `j`) | select another proposal; the table scrolls with the selection, so proposals below the screen come into view |
 | `PgUp` / `PgDn` | move a page at a time |
 | `Home` / `End` | jump to the first / last proposal |
-| `Esc` | back to the `--highlight` proposal and the top of the table |
+| `Enter` or `Space` | open the selected proposal; the same key again returns to the list |
+| `Esc` | back to the list, then to the `--highlight` proposal and the top of the table |
 | `f` | fire a show |
+| mouse | a click selects a proposal, a double click opens it, a click in the details goes back to the list, the wheel moves the selection |
+
+While govwatch listens to the mouse, hold `Shift` (on a Mac usually `Option` or `Fn`) to select
+text in the terminal, or start it with `--no-mouse`.
 
 The big digits, the trigger line ("INCLUDED" / "NOT included") and the purple marks follow
 the selection. The `--highlight` proposal keeps its purple numbers, bar and trend while another
 row is selected, and both get the biggest show when they pass the threshold.
+
+### Proposal details
+
+`Enter` or `Space` shows everything the node knows about the selected proposal, updated live
+like the table; `↑` / `↓` go to the next proposal without leaving the view:
+
+![Details of a proposal](docs/screenshot-details.png)
+
+- how many evonode or masternode votes are missing to the threshold
+- URL, amount, payment window and which payment comes next, submission time, payment address, hash
+- votes by node type and the share of enabled nodes that voted
+- yes and no votes cast in the last hour up to the last 30 days, the pace per day, the best day,
+  and where that pace leads by the next trigger cutoff (a straight line, not a forecast)
+- the absY history since the proposal was submitted, with the threshold line
+- its latest votes
+
+The history and the periods are rebuilt from the times of the current votes: when a node votes
+again, the node keeps only its newest vote, so the earlier one disappears from the past as well.
 
 ## Real-time updates (ZMQ)
 
