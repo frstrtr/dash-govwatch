@@ -34,6 +34,7 @@ Columns
 import argparse
 import json
 import random
+import unicodedata
 import math
 import re
 import os
@@ -246,8 +247,11 @@ class Paint:
         return "\033[%sm%s\033[0m" % (";".join(self.CODES[s] for s in styles), text)
 
 
+KNOWN_TAGS = (("七彩神仙鱼", "F2Pool"), ("\U0001F41F", "F2Pool"))   # F2Pool signs in Chinese ("discus fish") and with a fish
+
+
 def coinbase_tag(script_hex):
-    """Readable text in a coinbase script: runs of 4+ printable characters with letters in them."""
+    """Readable text in a coinbase script, UTF-8 aware: pool tags such as /ViaBTC/ or 七彩神仙鱼 (F2Pool)."""
     try:
         b = bytes.fromhex(script_hex)
     except ValueError:
@@ -257,24 +261,60 @@ def coinbase_tag(script_hex):
     mm = b.find(b"\xfa\xbemm")        # merged-mining commitment: marker, 32-byte hash, size, nonce
     if mm >= 0:
         b = b[:mm] + b[mm + 44:]
-    words = []
-    for r in re.findall(rb"[\x20-\x7e]{4,}", b):
-        w = r.decode().strip()
+    text = b.decode("utf-8", "replace")
+    words, emoji = [], ""
+    for run in re.split("[\x00-\x1f\x7f\ufffd]+", text):
+        w = re.sub(r"[;,]+$", "", re.sub(r"^[^\w/]+", "", run.strip()))   # no stray punctuation at the ends
         core = w.replace(" ", "")
-        tagged = len(core) >= 6 or "/" in w or " " in w                 # short bare runs are byte noise
-        if core and tagged and sum(c.isalpha() for c in core) * 2 >= len(core):   # mostly letters
-            words.append(w)
-    return " ".join(w for w in words if w)[:60]
+        if not core:
+            continue
+        letters = sum(c.isalpha() for c in core)
+        if all(ord(c) < 128 for c in core):
+            if "/" in w or " " in w:                                     # tag-like: /Pool/, Mined by X
+                ok = len(core) >= 4 and letters >= 3 and letters * 3 >= len(core)
+            else:                                                         # a bare word such as cyberpool.io
+                ok = len(core) >= 8 and re.fullmatch(r"[A-Za-z0-9._-]+", core) and letters * 2 >= len(core)
+            if ok:
+                words.append(w)
+        elif len(core) == 1 and ord(core) >= 0x1F000:
+            emoji = core                                                  # a lone emoji signature
+        else:                                                             # a word in another script, e.g. 七彩神仙鱼
+            wide = [c for c in core if ord(c) >= 128 and c.isalpha()]
+            scripts = {unicodedata.name(c, "?").split()[0] for c in wide}
+            if (len(wide) >= 3 and len(scripts) == 1
+                    and all(c.isalpha() or c in "/-_.:" or ord(c) >= 0x1F000 for c in core)):
+                words.append(w)
+    tag = " ".join(words)
+    for sig, name in KNOWN_TAGS:
+        if sig in tag or sig == emoji:
+            tag = (name + " " + tag).strip() if name not in tag else tag
+            break
+    return tag[:60]
+
+
+def tag_text(st, tag):
+    """The stream font has no CJK glyphs: keep ASCII there."""
+    if not st.ascii_tags or not tag:
+        return tag
+    return " ".join("".join(c for c in tag if ord(c) < 128 or c == "…").split()) or tag.encode("ascii", "replace").decode()
 
 
 def block_miner(rpc, st, height):
-    """Coinbase text of the block at a height, cached; '' when it has none, '?' when it can't be read."""
+    """Coinbase text of the block at a height (or its first payout address when it has none), cached; '?' when it can't be read."""
     if height in st.miners:
         return st.miners[height]
     try:
         bh = rpc("getblockhash", height)
         cb = rpc("getblock", bh, 1)["tx"][0]
-        tag = coinbase_tag(rpc("getrawtransaction", cb, 1, bh)["vin"][0].get("coinbase", ""))
+        tx = rpc("getrawtransaction", cb, 1, bh)
+        tag = coinbase_tag(tx["vin"][0].get("coinbase", ""))
+        if not tag:                    # no text: name the first payout address instead
+            for o in tx["vout"]:
+                spk = o.get("scriptPubKey", {})
+                a = spk.get("address") or (spk.get("addresses") or [""])[0]
+                if a and o.get("value", 0) > 0:
+                    tag = "untagged, pays %s…%s" % (a[:6], a[-4:])
+                    break
     except Exception:
         return "?"
     if len(st.miners) > 64:
@@ -306,6 +346,7 @@ class State:
         self.scanned = False
         self.anim = None      # new-block animation phase 0..1, None when idle
         self.miners = {}      # height -> coinbase text
+        self.ascii_tags = False
         self.blk_miner = None  # (height, text) of the newest block
         self.sb_miner = None   # (height, text) of the last superblock, kept until the next one
         self.fx_queue = []    # pending event lists: [("block", h), ("cross", hash), ...]
@@ -724,7 +765,7 @@ def fx_label(kinds, st, snap):
     ks = {k[0]: k for k in kinds}
     if "superblock" in ks:
         who = st.sb_miner[1] if (st.sb_miner and st.sb_miner[0] == ks["superblock"][1]) else ""
-        return "★ SUPERBLOCK %s MINED ★%s" % (num(ks["superblock"][1]), ("  by " + who) if who and who != "?" else "")
+        return "★ SUPERBLOCK %s MINED ★%s" % (num(ks["superblock"][1]), ("  by " + tag_text(st, who)) if who and who != "?" else "")
     if "c2pool" in ks:
         who = st.miners.get(ks["c2pool"][1], "")
         return "★ c2pool MINED BLOCK %s ★%s" % (num(ks["c2pool"][1]), ("  " + who) if who and who != "?" else "")
@@ -743,7 +784,7 @@ def fx_label(kinds, st, snap):
     if "show" in ks:
         return "✦ FIREWORKS ✦"
     who = st.blk_miner[1] if (st.blk_miner and st.blk_miner[0] == snap["h"]) else ""
-    return "◆ NEW BLOCK %s ◆%s" % (num(snap["h"]), ("  mined by " + who) if who and who != "?" else "")
+    return "◆ NEW BLOCK %s ◆%s" % (num(snap["h"]), ("  mined by " + tag_text(st, who)) if who and who != "?" else "")
 
 
 def last_c2pool_block(rpc, st, h, back=300):
@@ -1039,9 +1080,9 @@ def render(st, snap, args, paint, err=""):
                   snap["thr"], len(snap["rows"]), len(snap["trigs"]), num(snap["votes"]), hm(st.start, 0)))
     mtxt = []
     if st.blk_miner:
-        mtxt.append("block %s mined by %s" % (num(st.blk_miner[0]), paint(st.blk_miner[1] or "(no coinbase text)", "cyan", "b")))
+        mtxt.append("block %s mined by %s" % (num(st.blk_miner[0]), paint(tag_text(st, st.blk_miner[1]) or "(no coinbase text)", "cyan", "b")))
     if st.sb_miner:
-        mtxt.append("last superblock %s mined by %s" % (num(st.sb_miner[0]), paint(st.sb_miner[1] or "(no coinbase text)", "yellow", "b")))
+        mtxt.append("last superblock %s mined by %s" % (num(st.sb_miner[0]), paint(tag_text(st, st.sb_miner[1]) or "(no coinbase text)", "yellow", "b")))
     out.append("   ·   ".join(mtxt))
     if st.tempo_tot:
         c1, y1, n1, c6, y6, n6 = st.tempo_tot
@@ -1311,6 +1352,7 @@ def main():
 
     st.highlight = args.highlight or ""
     st.fx_256 = tty
+    st.ascii_tags = bool(getattr(args, "frames", False))
     keyed = threading.Event()
     if tty and sys.stdin.isatty() and not args.no_anim:  # key f fires a show on demand
         import termios

@@ -39,7 +39,10 @@ Times are UTC. `--utc-offset H` adds a local clock next to UTC.
 
 The header also shows who mined the newest block and the last superblock, read
 from the readable part of the coinbase script (for example `/P2Pool-DASH/c2pool/`);
-the superblock miner stays on screen until the next superblock.
+the superblock miner stays on screen until the next superblock. The text is read as
+UTF-8, so F2Pool's `七彩神仙鱼` signature is recognised and shown as `F2Pool`
+(the video feed keeps only the ASCII part). A block with no coinbase text shows its
+first payout address instead (`untagged, pays Xabcde…wxyz`).
 
 ## Live animations
 
