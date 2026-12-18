@@ -32,6 +32,7 @@ Columns
 """
 import argparse
 import json
+import re
 import os
 import shlex
 import shutil
@@ -45,6 +46,17 @@ import time
 from collections import deque
 
 SPARK = "▁▂▃▄▅▆▇█"
+ANSI = re.compile(r"\033\[[0-9;]*m")
+FRESH_S = 300    # a vote or count change this new is drawn bright
+RECENT_S = 900   # then normal; older votes in the list are dim
+RATE_BUCKET_S = 600
+RATE_BUCKETS = 18  # 3 h of 10-minute buckets in the vote-rate strip
+# 3-row digits for the milestone panel
+BIG = {"0": ("┏━┓", "┃ ┃", "┗━┛"), "1": (" ┓ ", " ┃ ", " ┻ "), "2": ("┏━┓", "┏━┛", "┗━━"),
+       "3": ("┏━┓", " ━┫", "┗━┛"), "4": ("┓ ┓", "┗━┫", "  ┛"), "5": ("┏━━", "┗━┓", "┗━┛"),
+       "6": ("┏━━", "┣━┓", "┗━┛"), "7": ("━━┓", "  ┃", "  ┛"), "8": ("┏━┓", "┣━┫", "┗━┛"),
+       "9": ("┏━┓", "┗━┫", "┗━┛"), ":": (" ", "╻", "╹"), "/": ("  ╱", " ╱ ", "╱  "),
+       "-": ("   ", "━━━", "   "), " ": (" ", " ", " ")}
 TARGET_SPACING = 150  # Dash Core estimates the superblock time with the 150 s target spacing
 TREND_H = 48          # hours of history in the trend column
 TREND_N = 12          # points in the trend column
@@ -197,7 +209,7 @@ def start_zmq(args, rpc, on_topic):
 
 class Paint:
     CODES = {"b": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33",
-             "blue": "34", "magenta": "35", "cyan": "36"}
+             "blue": "34", "magenta": "35", "cyan": "36", "rev": "7"}
 
     def __init__(self, on):
         self.on = on
@@ -225,6 +237,10 @@ class State:
         self.bt_h = None
         self.prev_trig = {}   # trigger hash -> absY
         self.last = None
+        self.seen = {}        # vote hash -> time this script first saw it (0 = already there at start)
+        self.pulse = {}       # proposal hash -> time its yes/no/abstain counts last changed
+        self.rate = []        # weighted votes per 10-minute bucket, oldest first
+        self.scanned = False
 
 
 def hm(ts, off):
@@ -273,6 +289,26 @@ def bar(v, thr, scale, w):
     return "".join(cells)
 
 
+def plain(s):
+    return ANSI.sub("", s)
+
+
+def big(text):
+    rows = ["", "", ""]
+    for ch in text:
+        g = BIG.get(ch, BIG[" "])
+        for i in range(3):
+            rows[i] += g[i] + " "
+    return rows
+
+
+def vu(vals):
+    if not vals or max(vals) <= 0:
+        return " " * len(vals)
+    hi = float(max(vals))
+    return "".join(" " if v <= 0 else SPARK[min(len(SPARK) - 1, int(v * (len(SPARK) - 1) / hi))] for v in vals)
+
+
 def num(n, d=0):
     return ("{:,.%df}" % d).format(n)
 
@@ -297,6 +333,7 @@ def poll(rpc, st):
     sb = int(gi["nextsuperblock"])
     win = sb - int(gi["superblockmaturitywindow"])
     sb_epoch = now + (sb - h) * TARGET_SPACING
+    cycle = int(gi.get("superblockcycle", 16616) or 16616)
 
     rows = []
     for hh, p in props.items():
@@ -370,6 +407,7 @@ def poll(rpc, st):
                 if dv:
                     parts.append("%+d%s" % (dv, tag))
             if parts:
+                st.pulse[r["hash"]] = now
                 st.events.append((now, "%s  %s  → absY %d" % (" ".join(parts), r["name"], r["abs"]), r["hash"]))
         for hh in st.prev:
             if hh not in cur:
@@ -392,7 +430,7 @@ def poll(rpc, st):
     st.prev = cur
     st.prev_trig = {t["hash"]: t["abs"] for t in tlist}
 
-    snap = dict(now=now, h=h, thr=thr, budget=budget, alloc=alloc, sb=sb, win=win, rows=rows,
+    snap = dict(now=now, h=h, thr=thr, cycle=cycle, budget=budget, alloc=alloc, sb=sb, win=win, rows=rows,
                 trigs=tlist, votes=int(cnt.get("votes", 0)) if isinstance(cnt, dict) else 0)
     st.last = snap
     return snap
@@ -402,6 +440,7 @@ def scan_tempo(rpc, st, rows):
     now = time.time()
     ty1 = tn1 = ty6 = tn6 = c1 = c6 = 0
     recent = []
+    rate = [0] * RATE_BUCKETS
     for r in rows:
         try:
             votes = rpc("gobject", "getcurrentvotes", r["hash"]) or {}
@@ -410,7 +449,7 @@ def scan_tempo(rpc, st, rows):
         y1 = n1 = y6 = n6 = 0
         last = 0
         signed_votes = []
-        for v in votes.values():
+        for vk, v in votes.items():
             f = str(v).split(":")
             if len(f) < 5 or f[3] != "funding":
                 continue
@@ -421,7 +460,10 @@ def scan_tempo(rpc, st, rows):
                 continue
             last = max(last, t)
             if now - t <= 86400:
-                recent.append((t, r["hash"], f[2], w))
+                recent.append((t, r["hash"], f[2], w, vk))
+            b = int((now - t) // RATE_BUCKET_S)
+            if 0 <= b < RATE_BUCKETS:
+                rate[RATE_BUCKETS - 1 - b] += w
             if f[2] in ("yes", "no"):
                 signed_votes.append((t, w if f[2] == "yes" else -w))
             age = now - t
@@ -442,6 +484,10 @@ def scan_tempo(rpc, st, rows):
         tn6 += n6
     st.tempo_tot = (c1, ty1, tn1, c6, ty6, tn6)
     st.recent = sorted(recent, reverse=True)[:80]
+    # first-seen time drives the fade; votes already there at start are not "new"
+    st.seen = {e[4]: st.seen.get(e[4], now if st.scanned else 0.0) for e in st.recent}
+    st.scanned = True
+    st.rate = rate
     st.tempo_at = now
 
 
@@ -474,11 +520,14 @@ def render(st, snap, args, paint, err=""):
     if st.tempo_tot:
         c1, y1, n1, c6, y6, n6 = st.tempo_tot
         out.append("votes cast, all proposals: last 1 h %d (weighted yes %d / no %d)   last 6 h %d (yes %d / no %d)   scanned %s"
-                   % (c1, y1, n1, c6, y6, n6, hm(st.tempo_at, off)))
+                   % (c1, y1, n1, c6, y6, n6, hm(st.tempo_at, off))
+                   + ("   vote rate 3 h ▕%s▏" % paint(vu(st.rate), "green") if st.rate else ""))
     else:
         out.append("")
     if err:
         out.append(paint("RPC error: " + err, "red", "b"))
+    if H >= 30 and W >= 100:
+        out.extend(panel(st, snap, args, paint, W, lw, ls, bt, off))
     out.append("")
 
     compact = W < 125
@@ -542,7 +591,9 @@ def render(st, snap, args, paint, err=""):
         name = paint("%-*s" % (name_w, trunc(r["name"], name_w)), *(("cyan", "b") if hl else (("dim",) if dim else ())))
         nums = " %8s %5d %5d %4d %3d %5s %5s" % ("%.2f" % r["amount"] if r["amount"] < 100000 else "%.0f" % r["amount"],
                                                  r["abs"], r["yes"], r["no"], r["ab"], signed(r["drun"]), signed(r["dpoll"]))
-        line = paint(("▶%2d " if hl else "%3d ") % i, *(("cyan", "b") if hl else ())) + name + paint(nums, *(("dim",) if dim else ()))
+        age = now - st.pulse.get(r["hash"], -1e9)
+        ns = ("yellow", "b") if age < FRESH_S else (("yellow",) if age < RECENT_S else (("dim",) if dim else ()))
+        line = paint(("▶%2d " if hl else "%3d ") % i, *(("cyan", "b") if hl else ())) + name + paint(nums, *ns)
         if tempo_cols:
             line += " %8s %8s" % (yn(tp[0], tp[1]) if tp else "…", yn(tp[2], tp[3]) if tp else "…")
         line += " " + paint("%-9s" % s, *sc) + " "
@@ -555,6 +606,8 @@ def render(st, snap, args, paint, err=""):
             else:
                 seg = "     " + spark(list(st.hist.get(r["hash"], [])), TREND_N)
             line += " " + paint(seg, "cyan" if hl else "dim")
+        if hl:
+            line = paint(plain(line).ljust(W - 1), "rev", "b")
         out.append(line)
     hidden = len(rows) - len(shown)
     if hidden > 0:
@@ -576,7 +629,7 @@ def render(st, snap, args, paint, err=""):
                      % args.tempo_every, "b"))
     if not st.recent:
         out.append(paint("  no votes in the last 24 h", "dim"))
-    for t, hh, outc, w in st.recent[:max(1, room - 1)]:
+    for t, hh, outc, w, vk in st.recent[:max(1, room - 1)]:
         kind = "evonode" if w >= 4 else "masternode"
         oc = paint("%-7s" % outc, *(("green",) if outc == "yes" else (("red",) if outc == "no" else ("dim",))))
         nm = st.names.get(hh, hh[:8])
@@ -585,12 +638,49 @@ def render(st, snap, args, paint, err=""):
         ahead = int(t - now) // 60
         tt = "%-12s" % (hm(t, off) + (" (+%dm)" % ahead if ahead >= 1 else ""))
         tt = paint(tt, "yellow") if ahead >= 1 else tt
-        out.append("  %s  %s %-2s %-10s  %s" % (tt, oc, "x%d" % w, kind, nm))
+        age = now - st.seen.get(vk, 0.0)
+        vl = "%s %s  %s %-2s %-10s  %s" % ("●" if age < FRESH_S else " ", tt, oc, "x%d" % w, kind, nm)
+        if age < FRESH_S:
+            vl = paint(plain(vl), "b", "yellow")
+        elif age >= RECENT_S:
+            vl = paint(plain(vl), "dim")
+        out.append(" " + vl)
     out = out[:max(1, H - 1)]
     out.append(paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
                      % (hms(now, off), zmq_status(st), args.interval, args.tempo_every,
                         "" if getattr(args, "frames", False) else " · Ctrl-C quits"), "dim"))
     return out
+
+
+def panel(st, snap, args, paint, W, lw, ls, bt, off):
+    """Big-digit milestones and a superblock-cycle progress bar (4 lines)."""
+    now = snap["now"]
+    eta = time.strftime("%H:%M", time.gmtime(now + ls * bt + off * 3600))
+    groups = [("blocks to SB", str(max(0, ls)), ("b",)), ("SB ETA" + (" UTC%+g" % off if off else " UTC"), eta, ("b",))]
+    hlr = [r for r in snap["rows"] if args.highlight and r["hash"].startswith(args.highlight)]
+    if hlr:
+        r = hlr[0]
+        ok = r["abs"] >= snap["thr"]
+        groups.append(("absY / %d  %s" % (snap["thr"], trunc(r["name"], 18)), "%d/%d" % (r["abs"], snap["thr"]),
+                       ("green", "b") if ok else ("red", "b")))
+    cols = [big(txt) for _, txt, _ in groups]
+    widths = [max(len(c[0]), len(g[0])) + 3 for c, g in zip(cols, groups)]
+    lines = ["".join(paint(g[0].ljust(wd), "dim") for g, wd in zip(groups, widths))]
+    for i in range(3):
+        lines.append("".join(paint(c[i].ljust(wd), *g[2]) for c, g, wd in zip(cols, groups, widths)))
+    if lw > 0:
+        state = paint("trigger window opens in %d blocks" % lw, "yellow", "b")
+    else:
+        state = paint("TRIGGER WINDOW OPEN", "magenta", "b")
+    cyc = snap["cycle"]
+    start = snap["sb"] - cyc
+    bw = max(10, min(60, W - 60))
+    pos = min(bw, max(0, int((snap["h"] - start) * bw / float(cyc))))
+    wpos = min(bw - 1, max(0, int((snap["win"] - start) * bw / float(cyc))))
+    cells = ["█" if k < pos else "░" for k in range(bw)]
+    cells[wpos] = "┃"
+    lines.append("SB cycle ▕%s▏ %3d%%   %s" % (paint("".join(cells), "cyan"), 100 * (snap["h"] - start) // cyc, state))
+    return lines
 
 
 def zmq_status(st):
