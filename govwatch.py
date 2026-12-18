@@ -32,6 +32,7 @@ Columns
 """
 import argparse
 import json
+import random
 import math
 import re
 import os
@@ -54,6 +55,14 @@ RATE_BUCKET_S = 600
 RATE_BUCKETS = 18  # 3 h of 10-minute buckets in the vote-rate strip
 ANIM_FRAMES = 14   # new-block animation: frames and seconds per frame
 ANIM_STEP = 0.11
+# fireworks: frames per event; the biggest event in a refresh sets the length
+FX_FRAMES = {"block": 16, "cross": 24, "deadline": 32, "trigger": 32, "show": 40, "selected": 44, "superblock": 64}
+# 256-colour ramps, bright to dark: particles fade along them as they fall
+RAMP = {"red": (196, 160, 124, 88, 52), "yellow": (226, 220, 178, 136, 94), "green": (46, 40, 34, 28, 22),
+        "cyan": (51, 45, 37, 30, 23), "magenta": (201, 165, 129, 91, 54), "blue": (39, 33, 27, 25, 18),
+        "white": (231, 253, 248, 243, 238)}
+FX_COLS = ["red", "yellow", "green", "cyan", "magenta", "blue"]
+SGR = re.compile(r"\033\[([0-9;]*)m")
 # 3-row digits for the milestone panel
 BIG = {"0": ("┏━┓", "┃ ┃", "┗━┛"), "1": (" ┓ ", " ┃ ", " ┻ "), "2": ("┏━┓", "┏━┛", "┗━━"),
        "3": ("┏━┓", " ━┫", "┗━┛"), "4": ("┓ ┓", "┗━┫", "  ┛"), "5": ("┏━━", "┗━┓", "┗━┛"),
@@ -80,7 +89,11 @@ def parse_args():
     ap.add_argument("--no-color", action="store_true", help="plain text without colours")
     ap.add_argument("--color", action="store_true", help="colours even when the output is not a terminal")
     ap.add_argument("--frames", action="store_true", help="for a video feed: plain frames, each ended by a form feed")
-    ap.add_argument("--no-anim", action="store_true", help="no new-block animation")
+    ap.add_argument("--no-anim", action="store_true", help="no new-block animation or fireworks")
+    ap.add_argument("--demo-anim", dest="demo_fx", action="store_const", const="sizes",
+                    help="play a small, a big and the biggest show once at start (same as --demo-fx sizes)")
+    ap.add_argument("--demo-fx", choices=["block", "cross", "selected", "trigger", "deadline", "superblock", "show", "sizes", "all"],
+                    help="play this event's fireworks once at start (all = each in turn), then run normally")
     ap.add_argument("--zmq", default="auto",
                     help="auto (default): ask the node (getzmqnotifications) for its block and governance feeds; "
                          "off: polling only; or tcp://HOST:PORT[,...] to subscribe there")
@@ -213,7 +226,7 @@ def start_zmq(args, rpc, on_topic):
 
 class Paint:
     CODES = {"b": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33",
-             "blue": "34", "magenta": "35", "cyan": "36", "rev": "7"}
+             "blue": "34", "magenta": "35", "cyan": "36", "white": "37", "rev": "7"}
 
     def __init__(self, on):
         self.on = on
@@ -246,6 +259,14 @@ class State:
         self.rate = []        # weighted votes per 10-minute bucket, oldest first
         self.scanned = False
         self.anim = None      # new-block animation phase 0..1, None when idle
+        self.fx_queue = []    # pending event lists: [("block", h), ("cross", hash), ...]
+        self.fx_kinds = None  # events of the animation now playing
+        self.fx_plan = None
+        self.fx_label = None
+        self.rowpos = {}      # proposal hash -> (screen row, threshold column) from the last render
+        self.highlight = ""
+        self.fx_256 = False   # 256-colour fireworks on a terminal; the stream feed keeps the basic colours
+        self.prev_status = {}
 
 
 def hm(ts, off):
@@ -294,6 +315,39 @@ def bar(v, thr, scale, w):
     return "".join(cells)
 
 
+def clip_ansi(line, n):
+    """Cut a coloured line to n visible characters, keeping its escape codes balanced."""
+    if len(ANSI.sub("", line)) <= n:
+        return line
+    out, seen, pos = [], 0, 0
+    for m in ANSI.finditer(line):
+        take = line[pos:m.start()][:max(0, n - seen)]
+        out.append(take)
+        seen += len(take)
+        out.append(m.group(0))
+        pos = m.end()
+    out.append(line[pos:][:max(0, n - seen)])
+    return "".join(out) + "\033[0m"
+
+
+def layout(W):
+    """Columns for a width: drop the trend, then poll and 1h/6h, before names get shorter.
+
+    Returns (name width, 1h/6h columns, poll column, trend width).
+    """
+    base = 4 + 48 + 11 + 1 + 20           # number columns, status, room for a 20-cell bar
+    name_w, tempo, poll, spark = 26, True, True, TREND_N + 5
+    if W < 100:                           # compact layout for narrow terminals
+        return (18 if W >= 72 else 12), False, False, 0
+    if base + name_w + 18 + spark + 1 > W:
+        spark = 0
+    if base + name_w + (18 if tempo else 0) > W:
+        tempo = poll = False
+    if base - 6 + name_w > W:
+        name_w = max(12, W - (base - 6))
+    return name_w, tempo, poll, spark
+
+
 def plain(s):
     return ANSI.sub("", s)
 
@@ -321,10 +375,10 @@ def runs(chars, styles, paint):
     return "".join(out)
 
 
-def banner(h, p, W, paint):
-    """A comet sweeps a rule left to right under a NEW BLOCK label."""
+def banner(label, p, W, paint):
+    """A comet sweeps a rule left to right under the event label."""
     L = max(30, W - 1)
-    txt = " ◆ NEW BLOCK %s ◆ " % num(h)
+    txt = " %s " % label
     s0 = (L - len(txt)) // 2
     x = int(p * (L + 18)) - 18
     flash = ("yellow", "b", "rev") if int(p * ANIM_FRAMES) % 2 == 0 else ("yellow", "b")
@@ -341,6 +395,162 @@ def banner(h, p, W, paint):
             chars.append("─")
             styles.append(("dim",))
     return runs(chars, styles, paint)
+
+
+def cells_of(line):
+    """ANSI line -> [(char, sgr codes)]."""
+    cells, cur, pos = [], "", 0
+    for m in SGR.finditer(line):
+        cells.extend((ch, cur) for ch in line[pos:m.start()])
+        code = m.group(1)
+        cur = "" if code in ("", "0") else (cur + ";" + code if cur else code)
+        pos = m.end()
+    cells.extend((ch, cur) for ch in line[pos:])
+    return cells
+
+
+def line_of(cells):
+    out, cur = [], ""
+    for ch, code in cells:
+        if code != cur:
+            out.append("\033[0m" if cur else "")
+            if code:
+                out.append("\033[%sm" % code)
+            cur = code
+        out.append(ch)
+    if cur:
+        out.append("\033[0m")
+    return "".join(out)
+
+
+def plan_fx(kinds, st, W, H, seed):
+    rng = random.Random(seed)
+    frames = max(FX_FRAMES[k[0]] for k in kinds)
+    dur = min(0.95, 13.0 / frames)       # each burst lives about 13 frames
+    bursts = []
+
+    def shells(n, rmin, rmax, cols, flash=False, crackle=False):
+        for _ in range(n):
+            bursts.append(dict(kind="shell", r0=rng.randint(2, max(3, H * 2 // 3)), c0=rng.randint(4, max(5, W - 6)),
+                               R=rng.uniform(rmin, rmax), n=rng.choice((10, 12, 14, 16)), rot=rng.random() * 6.3,
+                               cols=cols if flash else rng.sample(cols, min(2, len(cols))), flash=flash,
+                               crackle=crackle, t0=rng.uniform(0, 1 - dur), dur=dur))
+
+    def fountain(hh, waves, cols, flash=False):
+        pos = st.rowpos.get(hh)
+        if pos:
+            for w in range(waves):
+                bursts.append(dict(kind="fountain", r0=pos[0], c0=pos[1], n=12, v=rng.uniform(12, 16), g=10.0,
+                                   cols=cols, flash=flash, t0=min(1 - dur, w * dur * 0.6), dur=dur))
+
+    for k in kinds:
+        if k[0] == "block":            # small shells all over the screen
+            shells(4, 4, 8, FX_COLS)
+        elif k[0] == "cross":          # a green fountain from the proposal's threshold mark
+            fountain(k[1], 2, ["green", "yellow"])
+            shells(2, 5, 8, ["green", "yellow"])
+        elif k[0] == "selected":       # the selected proposal: big flashing shells and fountains
+            fountain(k[1], 4, FX_COLS, True)
+            shells(9, 9, 16, FX_COLS, flash=True)
+        elif k[0] == "deadline":       # crackling magenta and gold
+            shells(7, 6, 11, ["magenta", "yellow", "white"], crackle=True)
+        elif k[0] == "trigger":        # a new superblock trigger
+            shells(10, 8, 15, FX_COLS, flash=True)
+        elif k[0] == "show":           # on demand (key f)
+            shells(12, 7, 16, FX_COLS + ["white"], flash=True)
+        elif k[0] == "superblock":     # the finale
+            shells(16, 6, 18, FX_COLS + ["white"], flash=True)
+    return dict(frames=frames, bursts=bursts)
+
+
+def burst_points(b, q, f, H):
+    """(row, col, glyph, colour, fade 0..4) for one burst at its own phase q."""
+    pts = []
+    if b["kind"] == "fountain":
+        for k in range(b["n"]):
+            a = math.pi * (0.12 + 0.76 * k / float(b["n"] - 1))
+            col = b["cols"][(k + f) % len(b["cols"])] if b["flash"] else b["cols"][k % len(b["cols"])]
+            for lag, ch in ((0.0, "✦" if q < 0.25 else ("*" if q < 0.6 else "·")), (0.08, "·")):
+                t = q - lag
+                if t > 0:
+                    pts.append((b["r0"] - b["v"] * math.sin(a) * t + b["g"] * t * t,
+                                b["c0"] + 2.0 * b["v"] * math.cos(a) * t, ch, col, min(4, int(t * 5))))
+        return pts
+    launch = 0.3
+    if q < launch:                      # the rocket climbs from the bottom with a short trail
+        r = (H - 1) - ((H - 1) - b["r0"]) * (q / launch)
+        return [(r, b["c0"], "^", "white", 0), (r + 1, b["c0"], "|", b["cols"][0], 1), (r + 2, b["c0"], "·", b["cols"][0], 3)]
+    q2 = (q - launch) / (1 - launch)
+    R = b["R"] * (1 - (1 - q2) ** 2)
+    ch = "✦" if q2 < 0.2 else ("*" if q2 < 0.45 else ("+" if q2 < 0.7 else "·"))
+    lvl = min(4, int(q2 * 5))
+    drop = 5.0 * q2 * q2                # the sparks fall as they fade
+    for k in range(b["n"]):
+        a = 2 * math.pi * k / b["n"] + b["rot"]
+        col = b["cols"][(k + f) % len(b["cols"])] if b["flash"] else b["cols"][k % len(b["cols"])]
+        g = "x*+"[(k + f) % 3] if (b["crackle"] and q2 > 0.3) else ch
+        pts.append((b["r0"] + R * math.sin(a) * 0.5 + drop, b["c0"] + R * math.cos(a), g, col, lvl))
+        if q2 < 0.6:
+            pts.append((b["r0"] + 0.55 * R * math.sin(a) * 0.5 + drop, b["c0"] + 0.55 * R * math.cos(a), "·", col, lvl + 1))
+    if q2 < 0.15:
+        pts.append((b["r0"], b["c0"], "@", "white", 0))
+    return pts
+
+
+def fx_code(col, lvl, c256):
+    lvl = min(4, lvl)
+    if c256:
+        return "38;5;%d%s" % (RAMP[col][lvl], ";1" if lvl == 0 else "")
+    return ("1;" if lvl < 2 else ("2;" if lvl >= 4 else "")) + Paint.CODES[col]
+
+
+def overlay(out, plan, p, paint, W, c256=False):
+    grid = [cells_of(l) for l in out]
+    H = len(grid)
+    f = int(p * plan["frames"])
+    for b in plan["bursts"]:
+        q = (p - b["t0"]) / b["dur"]
+        if not 0 <= q <= 1:
+            continue
+        for r, c, ch, col, lvl in burst_points(b, q, f, H):
+            r, c = int(round(r)), int(round(c))
+            if 0 <= r < H and 0 <= c < W - 1:
+                row = grid[r]
+                if len(row) <= c:
+                    row.extend([(" ", "")] * (c + 1 - len(row)))
+                row[c] = (ch, fx_code(col, lvl, c256) if paint.on else "")
+    return [line_of(g) for g in grid]
+
+
+def fx_label(kinds, st, snap):
+    nm = lambda hh: trunc(st.names.get(hh, hh[:8]), 30)
+    ks = {k[0]: k for k in kinds}
+    if "superblock" in ks:
+        return "★ SUPERBLOCK %s MINED ★" % num(ks["superblock"][1])
+    if "selected" in ks:
+        return "★ %s PASSED THE THRESHOLD ★" % nm(ks["selected"][1])
+    if "trigger" in ks:
+        return "◆ NEW TRIGGER %s for superblock %s ◆" % (ks["trigger"][1][:8], num(snap["sb"]))
+    if "deadline" in ks:
+        return "◆ VOTING DEADLINE: trigger window open for superblock %s ◆" % num(ks["deadline"][1])
+    crosses = [k[1] for k in kinds if k[0] == "cross"]
+    if crosses:
+        return "✓ %s passed the threshold%s" % (nm(crosses[0]), " (+%d more)" % (len(crosses) - 1) if len(crosses) > 1 else "")
+    if "show" in ks:
+        return "✦ FIREWORKS ✦"
+    return "◆ NEW BLOCK %s ◆" % num(snap["h"])
+
+
+def demo_queue(kind, st, snap):
+    rows = snap["rows"]
+    sel = next((r["hash"] for r in rows if st.highlight and r["hash"].startswith(st.highlight)), None)
+    near = next((r["hash"] for r in rows if r["status"].startswith("short")), rows[0]["hash"] if rows else "")
+    trig = snap["trigs"][0]["hash"] if snap["trigs"] else "0" * 8
+    one = {"trigger": [("trigger", trig)], "show": [("show", 0)], "block": [("block", snap["h"])], "cross": [("cross", near)], "selected": [("selected", sel or near)],
+           "deadline": [("deadline", snap["sb"])], "superblock": [("superblock", snap["sb"])]}
+    order = {"all": ["block", "cross", "selected", "deadline", "superblock"],
+             "sizes": ["block", "cross", "selected"]}.get(kind, [kind])
+    return [one[k] for k in order]
 
 
 def ease(p):
@@ -379,6 +589,14 @@ def poll(rpc, st):
     win = sb - int(gi["superblockmaturitywindow"])
     sb_epoch = now + (sb - h) * TARGET_SPACING
     cycle = int(gi.get("superblockcycle", 16616) or 16616)
+    fx = []
+    if st.last is not None:
+        if st.last["h"] != h:
+            fx.append(("block", h))
+        if st.last.get("sb") == sb and st.last["h"] < win <= h:
+            fx.append(("deadline", sb))
+        if st.last.get("sb") != sb:
+            fx.append(("superblock", st.last["sb"]))
     if st.last is not None and st.last.get("sb") != sb:
         # the superblock was mined: start a new tracking cycle
         st.first.clear()
@@ -459,6 +677,11 @@ def poll(rpc, st):
             elif r["status"] in ("FUND", "nobudget"):
                 r["status"] = "not-in-T"
 
+    for r in rows:                     # a proposal entering the leading trigger is a crossing too
+        was = st.prev_status.get(r["hash"])
+        if r["status"] == "IN-TRIG" and was is not None and was != "IN-TRIG" and st.last is not None and st.last.get("sb") == sb:
+            fx.append(("selected" if (st.highlight and r["hash"].startswith(st.highlight)) else "cross", r["hash"]))
+    st.prev_status = {r["hash"]: r["status"] for r in rows}
     # vote-change events
     cur = {r["hash"]: (r["yes"], r["no"], r["ab"], r["abs"]) for r in rows}
     if st.prev is not None:
@@ -471,6 +694,8 @@ def poll(rpc, st):
             for dv, tag in ((r["yes"] - p0[0], "Y"), (r["no"] - p0[1], "N"), (r["ab"] - p0[2], "A")):
                 if dv:
                     parts.append("%+d%s" % (dv, tag))
+            if p0[3] < thr <= r["abs"]:
+                fx.append(("selected" if (st.highlight and r["hash"].startswith(st.highlight)) else "cross", r["hash"]))
             if parts:
                 st.pulse[r["hash"]] = now
                 st.events.append((now, "%s  %s  → absY %d" % (" ".join(parts), r["name"], r["abs"]), r["hash"]))
@@ -479,6 +704,8 @@ def poll(rpc, st):
                 st.events.append((now, "proposal gone: %s" % st.names.get(hh, hh[:8]), hh))
     for t in tlist:
         if t["hash"] not in st.prev_trig:
+            if st.last is not None and st.last.get("sb") == sb:
+                fx.append(("trigger", t["hash"]))
             st.events.append((now, "TRIGGER %s for block %s: %d payments, absY %d"
                               % (t["hash"][:8], num(t["height"]), len(t["props"]), t["abs"]), ""))
         else:
@@ -498,6 +725,8 @@ def poll(rpc, st):
     snap = dict(now=now, h=h, thr=thr, cycle=cycle, budget=budget, alloc=alloc, sb=sb, win=win, rows=rows,
                 trigs=tlist, votes=int(cnt.get("votes", 0)) if isinstance(cnt, dict) else 0)
     st.last = snap
+    if fx:
+        st.fx_queue.append(fx)
     return snap
 
 
@@ -593,21 +822,18 @@ def render(st, snap, args, paint, err=""):
         out.append(paint("RPC error: " + err, "red", "b"))
     if H >= 30 and W >= 100:
         out.extend(panel(st, snap, args, paint, W, lw, ls, bt, off))
-    out.append(banner(h, st.anim, W, paint) if st.anim is not None else "")
+    out.append(banner(st.fx_label or "◆ NEW BLOCK %s ◆" % num(h), st.anim, W, paint) if st.anim is not None else "")
 
-    compact = W < 125
-    name_w = 26 if W >= 110 else 18
-    tempo_cols = not compact
-    spark_w = 0 if compact else TREND_N + 5
-    fixed = 4 + name_w + 48 + (18 if tempo_cols else 0) + 11
-    bar_w = W - fixed - (spark_w + 1 if spark_w else 0) - 1
-    if bar_w < 10 and spark_w:
-        spark_w = 0
-        bar_w = W - fixed - 1
-    bar_w = max(0, bar_w)
+    name_w, tempo_cols, poll_col, spark_w = layout(W)
+    fixed = 4 + name_w + (48 if poll_col else 42) + (18 if tempo_cols else 0) + 11
+    bar_w = max(0, W - fixed - (spark_w + 1 if spark_w else 0) - 1)
+    if bar_w < 8:
+        bar_w = 0
     scale = float(max([snap["thr"] * 1.3] + [r["abs"] for r in snap["rows"]]))
 
-    hdr = "%3s %-*s %8s %5s %5s %5s %4s %3s %5s %5s" % ("#", name_w, "proposal", "DASH", "pays", "absY", "yes", "no", "ab", "run", "poll")
+    hdr = "%3s %-*s %8s %5s %5s %5s %4s %3s %5s" % ("#", name_w, "proposal", "DASH", "pays", "absY", "yes", "no", "ab", "run")
+    if poll_col:
+        hdr += " %5s" % "poll"
     if tempo_cols:
         hdr += " %8s %8s" % ("1h y/n", "6h y/n")
     hdr += " %-9s " % "status"
@@ -655,14 +881,17 @@ def render(st, snap, args, paint, err=""):
             sc = ("dim",)
         name = paint("%-*s" % (name_w, trunc(r["name"], name_w)), *(("cyan", "b") if hl else (("dim",) if dim else ())))
         pays = "%d/%d" % (r["kpay"], r["npay"]) if r.get("npay", 1) > 1 else "·"
-        nums = " %8s %5s %5d %5d %4d %3d %5s %5s" % ("%.2f" % r["amount"] if r["amount"] < 100000 else "%.0f" % r["amount"],
-                                                 pays, r["abs"], r["yes"], r["no"], r["ab"], signed(r["drun"]), signed(r["dpoll"]))
+        nums = " %8s %5s %5d %5d %4d %3d %5s" % ("%.2f" % r["amount"] if r["amount"] < 100000 else "%.0f" % r["amount"],
+                                             pays, r["abs"], r["yes"], r["no"], r["ab"], signed(r["drun"]))
+        if poll_col:
+            nums += " %5s" % signed(r["dpoll"])
         age = now - st.pulse.get(r["hash"], -1e9)
         ns = ("yellow", "b") if age < FRESH_S else (("yellow",) if age < RECENT_S else (("dim",) if dim else ()))
         line = paint(("▶%2d " if hl else "%3d ") % i, *(("cyan", "b") if hl else ())) + name + paint(nums, *ns)
         if tempo_cols:
             line += " %8s %8s" % (yn(tp[0], tp[1]) if tp else "…", yn(tp[2], tp[3]) if tp else "…")
         line += " " + paint("%-9s" % s, *sc) + " "
+        st.rowpos[r["hash"]] = (len(out), len(plain(line)) + (min(bar_w - 1, int(round(snap["thr"] / scale * bar_w))) if bar_w else 0))
         if bar_w:
             g = 1.0 if st.anim is None else ease(st.anim)
             cells = bar(r["abs"] * g, snap["thr"], scale, bar_w)
@@ -717,10 +946,14 @@ def render(st, snap, args, paint, err=""):
         elif age >= RECENT_S:
             vl = paint(plain(vl), "dim")
         out.append(" " + vl)
-    out = out[:max(1, H - 1)]
+    out = [clip_ansi(l, W - 1) for l in out[:max(1, H - 1)]]
     out.append(paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
                      % (hms(now, off), zmq_status(st), args.interval, args.tempo_every,
                         "" if getattr(args, "frames", False) else " · Ctrl-C quits"), "dim"))
+    if st.anim is not None and st.fx_kinds:
+        if st.fx_plan is None:
+            st.fx_plan = plan_fx(st.fx_kinds, st, W, len(out), repr(st.fx_kinds))
+        out = overlay(out, st.fx_plan, st.anim, paint, W, st.fx_256)
     return out
 
 
@@ -800,7 +1033,11 @@ def main():
 
     st.zmq = start_zmq(args, rpc, on_topic)
 
+    term = []
+
     def restore(*_):
+        for undo in term:
+            undo()
         if tty:
             sys.stdout.write("\033[?25h\033[?1049l")
             sys.stdout.flush()
@@ -808,6 +1045,14 @@ def main():
 
     signal.signal(signal.SIGINT, restore)
     signal.signal(signal.SIGTERM, restore)
+    resized = threading.Event()
+
+    def on_resize(*_):
+        resized.set()
+        wake.set()
+
+    if tty and hasattr(signal, "SIGWINCH"):  # --frames and --once keep a fixed size
+        signal.signal(signal.SIGWINCH, on_resize)
     if args.frames:  # a feed over ssh ends with its reader: stdin closes when the ssh client goes away
         def watch_stdin():
             while sys.stdin.buffer.read(4096):
@@ -827,7 +1072,38 @@ def main():
             sys.stdout.write("\f")
         sys.stdout.flush()
 
-    shown_h = None
+    st.highlight = args.highlight or ""
+    st.fx_256 = tty
+    keyed = threading.Event()
+    if tty and sys.stdin.isatty() and not args.no_anim:  # key f fires a show on demand
+        import termios
+        import tty as ttymode
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        ttymode.setcbreak(fd)
+        term.append(lambda: termios.tcsetattr(fd, termios.TCSADRAIN, saved))
+
+        def keys():
+            while True:
+                ch = os.read(fd, 1)
+                if not ch:
+                    return
+                if ch in (b"f", b"F"):
+                    st.fx_queue.append([("show", 0)])
+                    keyed.set()
+                    wake.set()
+
+        threading.Thread(target=keys, daemon=True).start()
+    demo = args.demo_fx
+
+    def play(kinds, snap, err):
+        frames = max(FX_FRAMES[k[0]] for k in kinds)
+        st.fx_kinds, st.fx_plan, st.fx_label = kinds, None, fx_label(kinds, st, snap)
+        for k in range(frames):
+            st.anim = k / float(frames)
+            show(render(st, snap, args, paint, err))
+            time.sleep(ANIM_STEP)
+        st.anim = st.fx_kinds = st.fx_plan = st.fx_label = None
 
     while True:
         t0 = time.time()
@@ -847,13 +1123,15 @@ def main():
         if snap is None:
             sys.stdout.write(("\033[H\033[J" if tty else "") + "waiting for dash-cli: %s\n" % err)
         else:
-            if shown_h is not None and snap["h"] != shown_h and (tty or args.frames) and not args.no_anim:
-                for k in range(ANIM_FRAMES):
-                    st.anim = k / float(ANIM_FRAMES)
-                    show(render(st, snap, args, paint, err))
-                    time.sleep(ANIM_STEP)
-                st.anim = None
-            shown_h = snap["h"]
+            if demo and not err:
+                st.fx_queue[:0] = demo_queue(demo, st, snap)
+                demo = None
+            queue, st.fx_queue = st.fx_queue, []
+            if queue and (tty or args.frames) and not args.no_anim and not err:
+                if not st.rowpos:
+                    render(st, snap, args, paint, err)  # lay the rows out once so fountains know where to start
+                for kinds in queue:
+                    play(kinds, snap, err)
             frame = render(st, snap, args, paint, err)
             if tty:
                 sys.stdout.write("\033[H" + "\n".join(l + "\033[K" for l in frame) + "\033[J")
@@ -869,6 +1147,23 @@ def main():
         while time.time() < deadline:
             if wake.wait(max(0.0, deadline - time.time())):
                 wake.clear()
+                if keyed.is_set():
+                    keyed.clear()
+                    if st.last is not None:
+                        queue, st.fx_queue = st.fx_queue, []
+                        for kinds in queue:
+                            play(kinds, st.last, err)
+                        show(render(st, st.last, args, paint, err))
+                    if not cues and not resized.is_set():
+                        continue
+                if resized.is_set():
+                    resized.clear()
+                    time.sleep(0.05)  # let a drag settle; later resizes set the flag again
+                    if st.last is not None:
+                        sys.stdout.write("\033[2J")
+                        show(render(st, st.last, args, paint, err))
+                    if not cues:
+                        continue
                 time.sleep(1.5)  # let a burst of notifications arrive
                 time.sleep(max(0.0, t0 + 3 - time.time()))  # at most one refresh per 3 s
                 break
