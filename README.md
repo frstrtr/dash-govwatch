@@ -157,6 +157,22 @@ python3 govstream.py youtube --ssh user@node --ssh-opts "-i ~/.ssh/id_ed25519" -
 With `--ssh`, `govwatch.py` must be in the remote home directory (or set
 `--remote-cmd`). The remote process ends when the stream stops.
 
+### Music
+
+The stream plays every track in `~/.config/govstream/music` in a loop (or the file or
+folder given with `--music`; `--music-volume` sets the level). Formats can be mixed:
+tracker modules (`.xm`, `.s3m`, `.mod`, `.it`), `.ogg`, `.mp3`, `.wav` and `.flac`. A file
+that can't be played is skipped, and tracks added while the stream runs join at the next
+round. With nothing in the folder the stream is silent.
+
+`chiptune.py` writes an original track in the old keygen style, free to use (MIT):
+
+```sh
+python3 chiptune.py ~/.config/govstream/music/govwatch-theme.wav
+```
+
+### Background
+
 Start in the background and stop:
 
 ```sh

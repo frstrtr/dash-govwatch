@@ -305,7 +305,8 @@ def coinbase_tag(script_hex):
 
 
 def tag_text(st, tag):
-    """The stream font has no CJK glyphs: keep ASCII there."""
+    """The tag as shown after "mined by"; the stream font has no CJK glyphs, so only ASCII is kept there."""
+    tag = re.sub(r"(?i)^mined by\s+(?=\S)", "", tag) if tag else tag
     if not st.ascii_tags or not tag:
         return tag
     return " ".join("".join(c for c in tag if ord(c) < 128 or c == "…").split()) or tag.encode("ascii", "replace").decode()
@@ -1287,7 +1288,8 @@ def render(st, snap, args, paint, err=""):
         above, below = first, len(rows) - len(shown) - first
         more = " · ".join(x for x in ("▲ %d more above" % above if above > 0 else "", "▼ %d more below" % below if below > 0 else "") if x)
         hint = "↑/↓ select, PgUp/PgDn page" + (", Esc back" if st.nav else "") if st.keys else "use --rows or a taller terminal"
-        out.append(paint(trunc("    " + (more + "   " if more else "") + "(" + hint + ")", W - 1), "dim"))
+        hint = "" if getattr(args, "frames", False) else "   (" + hint + ")"     # viewers of a stream can't do either
+        out.append(paint(trunc("    " + more + hint, W - 1), "dim"))
 
     out.extend(trig_lines)
 
