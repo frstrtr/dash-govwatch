@@ -53,7 +53,7 @@ To keep the session when the connection drops, run it in tmux: `tmux new -s govw
 detach with `Ctrl-b d`, come back with `tmux attach -t govwatch`.
 
 Check: the header shows the current height, and `Enter` opens a proposal. 160 × 45 characters or more
-show everything. Press `Ctrl-C` to quit.
+show everything. Press `q` to quit.
 
 ## 3. Instant updates (ZMQ)
 
@@ -169,8 +169,11 @@ Restart the terminal view or the service afterwards, and copy `govwatch.py` to t
 | What you see | What to do |
 |---|---|
 | `waiting for dash-cli: …` | `dash-cli` can't reach the node: check that dashd runs, and the options in `--cli` |
+| `the node has not answered for … s` | dashd is busy or hangs; the view goes on by itself when it answers |
+| `--highlight …: no such proposal` | the prefix doesn't match a current proposal: take it from `dash-cli gobject list valid proposals` |
 | no proposals | the node is still syncing governance: `dash-cli mnsync status` should say `"IsSynced": true` |
 | the last line says `polling` | the node publishes no ZMQ topics, see section 3 |
+| `view feed ended (rc …)` | the text after it is the reason, from ssh or govwatch; the picture stays, and the next try comes after 15 s |
 | `No such filter: 'drawtext'` | this ffmpeg was built without it: install the package of your distribution |
 | boxes instead of characters in the video | give a monospaced font that has them: `--font /path/font.ttf` |
 | `empty stream key` or a missing key file | repeat step 2 of section 5 |
