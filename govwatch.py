@@ -72,7 +72,9 @@ ANIM_FRAMES = 14   # new-block animation: frames and seconds per frame
 ANIM_STEP = 0.11
 # fireworks: frames per event; the biggest event in a refresh sets the length
 FX_FRAMES = {"block": 16, "cross": 24, "deadline": 32, "trigger": 32, "show": 40, "selected": 44, "superblock": 64, "c2pool": 96, "novote": 30}
-FALL_FRAMES, RAIN_FRAMES, FALL_STEP = 18, 20, 0.045   # between the list and the details: one view falls apart, the next one falls in
+SYNC = ("\033[?2026h", "\033[?2026l")     # a terminal that knows this mode shows the frame in one piece; others ignore it
+FALL_FPS, FALL_ACC = 60, 18     # between the list and the details: ticks a second, ticks until a letter is at full speed
+PILE_T, OUT_T, IN_T = 26, 7, 20     # the letters let go within this many ticks
 SNAKE_RAMP = (118, 46, 40, 34, 28, 22)   # head to tail, 256 colours
 SNAKE_A, SNAKE_B, SNAKE_C = 0.08, 0.80, 0.97   # view dims until A, the game runs until B, view is back by C
 # 256-colour ramps, bright to dark: particles fade along them as they fall
@@ -447,18 +449,35 @@ def bar(v, thr, scale, w):
     return "".join(cells)
 
 
+def wide(ch):
+    """Does a terminal draw this character two columns wide? (Chinese, Japanese and Korean text, emoji)"""
+    return ch >= "\u2e80" and unicodedata.east_asian_width(ch) in "WF"
+
+
+def width(text):
+    return len(text) + sum(1 for ch in text if wide(ch))
+
+
 def clip_ansi(line, n):
-    """Cut a coloured line to n visible characters, keeping its escape codes balanced."""
-    if len(ANSI.sub("", line)) <= n:
+    """Cut a coloured line to n columns, with … where text is lost, keeping its escape codes balanced."""
+    text = ANSI.sub("", line)
+    if width(text) <= n:
         return line
-    out, seen, pos = [], 0, 0
-    for m in ANSI.finditer(line):
-        take = line[pos:m.start()][:max(0, n - seen)]
-        out.append(take)
-        seen += len(take)
-        out.append(m.group(0))
-        pos = m.end()
-    out.append(line[pos:][:max(0, n - seen)])
+    mark = "…" if n > 0 and width(text.rstrip()) > n else ""
+    out, left, pos = [], max(0, n - len(mark)), 0
+    for m in list(ANSI.finditer(line)) + [None]:
+        for ch in line[pos:m.start() if m else len(line)]:
+            if left is None:
+                break
+            left -= 2 if wide(ch) else 1
+            if left < 0:
+                left = None
+                out.append(mark)
+                break
+            out.append(ch)
+        if m:
+            out.append(m.group(0))
+            pos = m.end()
     return "".join(out) + "\033[0m"
 
 
@@ -510,7 +529,7 @@ def runs(chars, styles, paint):
 def banner(label, p, W, paint):
     """A comet sweeps a rule left to right under the event label."""
     L = max(30, W - 1)
-    txt = " %s " % label
+    txt = [ch for ch, _ in cells_of(" %s " % label)]
     s0 = (L - len(txt)) // 2
     x = int(p * (L + 18)) - 18
     flash = ("yellow", "b", "rev") if int(p * ANIM_FRAMES) % 2 == 0 else ("yellow", "b")
@@ -530,20 +549,29 @@ def banner(label, p, W, paint):
 
 
 def cells_of(line):
-    """ANSI line -> [(char, sgr codes)]."""
+    """ANSI line -> [(char, sgr codes)], one per column: the second column of a wide character is ""."""
     cells, cur, pos = [], "", 0
-    for m in SGR.finditer(line):
-        cells.extend((ch, cur) for ch in line[pos:m.start()])
-        code = m.group(1)
-        cur = "" if code in ("", "0") else (cur + ";" + code if cur else code)
-        pos = m.end()
-    cells.extend((ch, cur) for ch in line[pos:])
+    for m in list(SGR.finditer(line)) + [None]:
+        for ch in line[pos:m.start() if m else len(line)]:
+            cells.append((ch, cur))
+            if wide(ch):
+                cells.append(("", cur))
+        if m:
+            code = m.group(1)
+            cur = "" if code in ("", "0") else (cur + ";" + code if cur else code)
+            pos = m.end()
     return cells
 
 
 def line_of(cells):
-    out, cur = [], ""
-    for ch, code in cells:
+    out, cur, left = [], "", False      # left: the cell before this one is the first half of a wide character
+    for i, (ch, code) in enumerate(cells):
+        if ch >= "\u2e80" and wide(ch):
+            left = i + 1 < len(cells) and not cells[i + 1][0]
+            ch = ch if left else " "    # an effect covers its other half
+        else:
+            ch = ch if ch or left else " "
+            left = False
         if code != cur:
             out.append("\033[0m" if cur else "")
             if code:
@@ -786,32 +814,40 @@ def overlay(out, plan, p, paint, W, c256=False):
     return [line_of(g) for g in grid]
 
 
-def plan_fall(frame, rng):
-    """The letters of a screen by column, the lowest first: (row, char, codes, when it lets go)."""
+def plan_fall(grid, rng, ticks):
+    """The letters of a screen by column, the lowest first: (row, (char, codes), tick when it lets go)."""
     cols = {}
-    for r in range(len(frame) - 1, -1, -1):
-        for c, (ch, code) in enumerate(cells_of(frame[r])):
-            if ch != " " or "48;" in code:
-                cols.setdefault(c, []).append((r, ch, code, rng.random() ** 1.5 * 0.45))
+    for r in range(len(grid) - 1, -1, -1):
+        for c, cell in enumerate(grid[r]):
+            if cell[0] != " " or "48;" in cell[1]:
+                cols.setdefault(c, []).append((r, cell, int(rng.random() ** 1.5 * ticks)))
     return cols
 
 
-def fall_fx(grid, cols, p, how):
-    """Draw falling letters into the grid: they let go one by one and fall faster and faster.
+def fallen(n):
+    """Rows a letter has fallen n ticks after it let go: faster and faster, then one row a tick.
+
+    More than one row a tick looks like jumping: a terminal can't draw a letter between two rows."""
+    return 0 if n <= 0 else n * n // (2 * FALL_ACC) if n < FALL_ACC else n - FALL_ACC // 2
+
+
+def fall_fx(grid, cols, n, how):
+    """Draw falling letters into the grid, n ticks after the start.
 
     "pile": down to a heap at the bottom, as in the old DOS virus; "out": through the bottom of the
     screen; "in": from above the screen to their own places. What is below stops a letter."""
     H = len(grid)
+    way = [fallen(k) for k in range(min(n, 2 * H + FALL_ACC) + 1)]
+    last = len(way) - 1
     for c, letters in cols.items():
         floor = 3 * H if how == "out" else H
-        for r, ch, code, t0 in letters:
-            t0 *= 0.3 if how == "out" else 1        # a heap goes almost at once
-            y = r + (int(H * ((p - t0) / 0.5) ** 2) if p > t0 else 0)
+        for r, cell, t0 in letters:
+            y = r + (way[min(n - t0, last)] if n > t0 else 0)
             if how == "in":
                 y = min(r, y - H)
             floor = min(y, floor - 1)
-            if 0 <= floor < H and c < len(grid[floor]):
-                grid[floor][c] = (ch, code)
+            if 0 <= floor < H:
+                grid[floor][c] = cell
     return grid
 
 
@@ -828,7 +864,8 @@ def flash(out, plan, p, kinds, W, c256):
         code = ("1;30;43" if sb else "1;97;45") if f % 4 == 0 else ("1;30;46" if sb else "1;30;43")
     else:      # the stream feed draws no backgrounds: flash the text colour instead
         code = ("1;33" if sb else "1;35") if f % 4 == 0 else "1;36"
-    return ["\033[%sm%s\033[0m" % (code, plain(l)[:W - 1].ljust(W - 1)) for l in out]
+    text = [plain(clip_ansi(l, W - 1)) for l in out]
+    return ["\033[%sm%s\033[0m" % (code, l + " " * (W - 1 - width(l))) for l in text]
 
 
 def fx_label(kinds, st, snap):
@@ -1401,6 +1438,7 @@ def details(st, snap, r, args, paint, W, room, base):
     show_chart = len(votes) > 1
     show_list = bool(votes)
     size = lambda: len(head) + 1 + len(info) + 1 + len(table) + len(facts) + (7 if show_chart else 0) + (4 if show_list else 0)
+    every = info
     if size() > room:
         info = info[:5]
     if size() > room:
@@ -1409,6 +1447,7 @@ def details(st, snap, r, args, paint, W, room, base):
         info = info[:3]
     if size() > room:
         show_chart = False
+        info = every[:max(3, len(info) + room - size())]        # the lines that the chart doesn't need
     extra = max(0, room - size())
     lines = -(-len(votes) // per_line) if show_list else 0       # what the whole list would need
     if show_chart:
@@ -1507,7 +1546,7 @@ def render(st, snap, args, paint, err=""):
         c1, y1, n1, c6, y6, n6 = st.tempo_tot
         out.append("votes cast, all proposals: last 1 h %d (weighted yes %d / no %d)   last 6 h %d (yes %d / no %d)   scanned %s"
                    % (c1, y1, n1, c6, y6, n6, hm(st.tempo_at, off))
-                   + ("   vote rate 3 h ▕%s▏" % paint(vu(st.rate), "green") if st.rate else ""))
+                   + ("   vote rate 3 h ▕%s▏" % paint(vu(st.rate), "green") if any(st.rate or ()) else ""))
     else:
         out.append("")
     if err:
@@ -1549,11 +1588,16 @@ def render(st, snap, args, paint, err=""):
         trig_lines.append(paint("TRIGGERS for superblock %s (leading first)" % num(snap["sb"]), "magenta", "b"))
         for i, t in enumerate(snap["trigs"][:3]):
             ours = any(p.startswith(st.highlight) for p in t["props"]) if st.highlight else False
-            trig_lines.append("  %d) %s  absY %d (yes %d / no %d)  poll %s  pays %d, %s DASH%s"
-                              % (i + 1, t["hash"][:8], t["abs"], t["yes"], t["no"], signed(t["dpoll"]),
-                                 len(t["props"]), num(t["total"], 2),
-                                 ("   " + paint("highlighted proposal INCLUDED", "green", "b")) if ours else
-                                 (("   " + paint("highlighted proposal NOT included", "red", "b")) if st.highlight else "")))
+            paid = "pays %d, %s DASH" % (len(t["props"]), num(t["total"], 2))
+            for long in (True, False):      # a narrow screen gets the short wording
+                text = "  %d) %s  absY %d" % (i + 1, t["hash"][:8], t["abs"])
+                text += " (yes %d / no %d)  poll %s  %s" % (t["yes"], t["no"], signed(t["dpoll"]), paid) if long else "  " + paid
+                if st.highlight:
+                    word = ("highlighted proposal %s" % ("INCLUDED" if ours else "NOT included")) if long else "highlighted: %s" % ("in" if ours else "NOT in")
+                    text += "   " + paint(word, "green" if ours else "red", "b")
+                if len(plain(text)) < W:
+                    break
+            trig_lines.append(text)
             names = ", ".join(st.names.get(p, p[:8]) for p in t["props"])
             trig_lines.append("     " + trunc(names, W - 6))
 
@@ -1628,9 +1672,14 @@ def render(st, snap, args, paint, err=""):
         first = st.top if st.nav else 0
         above, below = first, len(rows) - len(shown) - first
         more = " · ".join(x for x in ("▲ %d more above" % above if above > 0 else "", "▼ %d more below" % below if below > 0 else "") if x)
-        hint = "↑/↓ or click: select, Enter or double click: details, PgUp/PgDn: page" + (", Esc: back" if st.nav else "") if st.keys else "use --rows or a taller terminal"
-        hint = "" if getattr(args, "frames", False) else "   (" + hint + ")"     # viewers of a stream can't do either
-        out.append(paint(trunc("    " + more + hint, W - 1), "dim"))
+        esc = ", Esc: back" if st.nav else ""
+        hints = ["use --rows or a taller terminal"] if not st.keys else [
+            "↑/↓ or click: select, Enter or double click: details, PgUp/PgDn: page" + esc, "↑/↓: select, Enter: details, PgUp/PgDn: page" + esc,
+            "↑/↓: select, Enter: details" + esc, "↑/↓, Enter" + esc]
+        more = "    " + more + ("   " if more else "")
+        if not getattr(args, "frames", False):      # viewers of a stream can't press a key
+            more += "(%s)" % next((x for x in hints if len(more) + len(x) + 2 < W), hints[-1])
+        out.append(paint(trunc(more.rstrip(), W - 1), "dim"))
 
     out.extend(trig_lines)
 
@@ -1777,7 +1826,7 @@ def main():
 
     def show(frame):
         if tty:
-            sys.stdout.write("\033[H" + "\n".join(l + "\033[K" for l in frame) + "\033[J")
+            sys.stdout.write(SYNC[0] + "\033[H" + "\n".join(l + "\033[K" for l in frame) + "\033[J" + SYNC[1])
         else:
             sys.stdout.write("\n".join(frame) + "\n")
         if args.frames:
@@ -1795,21 +1844,33 @@ def main():
         shown.update(frame=frame, view=view)
 
     def fall(old, new):
-        H, W = max(len(old), len(new)), max(len(plain(l)) for l in old + new)
-        goes, comes = plan_fall(old, random), plan_fall(new, random)
-        for k in range(1, FALL_FRAMES + RAIN_FRAMES):
-            grid = [[(" ", "")] * W for _ in range(H)]
-            if k <= FALL_FRAMES:
-                fall_fx(grid, goes, k / float(FALL_FRAMES), "pile")
-            else:               # the last letter is down: the heap drops out, the new view drops in
-                p = (k - FALL_FRAMES) / float(RAIN_FRAMES)
-                fall_fx(fall_fx(grid, heap, p, "out"), comes, p, "in")
-            step = [line_of(row) for row in grid]
-            if k == FALL_FRAMES:
-                heap = plan_fall(step, random)
-            show(step)
-            if keyed.wait(FALL_STEP) or resized.is_set():     # a key or a resize: straight to the new view
-                return
+        """One view falls to a heap; when its last letter is down, the heap drops out and the next view drops in."""
+        # a wide character can't fall as two halves: two blots until it is back on its place
+        old, new = [[(c if c[0] and not wide(c[0]) else ("▒", c[1])) for c in cells_of(l)] for l in old], \
+                   [[(c if c[0] and not wide(c[0]) else ("▒", c[1])) for c in cells_of(l)] for l in new]
+        H, W = max(len(old), len(new)), max(len(l) for l in old + new)
+        blank = (" ", "")
+
+        def picture(n, layers):
+            grid = [[blank] * W for _ in range(H)]
+            for cols, how in layers:
+                fall_fx(grid, cols, n, how)
+            return grid
+
+        pile = ((plan_fall(old, random, PILE_T), "pile"),)
+        seen, heap = picture(0, pile), picture(9999, pile)
+        swap = ((plan_fall(heap, random, OUT_T), "out"), (plan_fall(new, random, IN_T), "in"))
+        for layers, rest in (pile, heap), (swap, picture(9999, swap)):
+            t0, n = time.monotonic(), 0
+            while seen != rest:
+                n = max(n + 1, int((time.monotonic() - t0) * FALL_FPS))     # late: go on from where the letters are by now
+                grid = picture(n, layers)
+                step = "".join("\033[%d;1H%s\033[K" % (r + 1, line_of(grid[r])) for r in range(H) if grid[r] != seen[r])
+                if keyed.wait(max(0.0, t0 + n / float(FALL_FPS) - time.monotonic())) or resized.is_set():
+                    return      # a key or a resize: straight to the new view
+                sys.stdout.write(SYNC[0] + step + SYNC[1])
+                sys.stdout.flush()
+                seen = grid
 
     st.highlight = st.home = args.highlight or ""
     st.fx_256 = sys.stdout.isatty() and not args.frames
@@ -1868,10 +1929,12 @@ def main():
     def play(kinds, snap, err):
         frames = max(FX_FRAMES[k[0]] for k in kinds)
         st.fx_kinds, st.fx_plan, st.fx_label = kinds, None, fx_label(kinds, st, snap)
+        due = time.monotonic()
         for k in range(frames):
             st.anim = k / float(frames)
             draw(snap, err)
-            time.sleep(ANIM_STEP)
+            due = max(due + ANIM_STEP, time.monotonic())        # an even pace, whatever a frame costs to draw
+            time.sleep(due - time.monotonic() if due > time.monotonic() else 0)
         st.anim = st.fx_kinds = st.fx_plan = st.fx_label = None
 
     while True:
