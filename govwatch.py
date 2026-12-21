@@ -23,13 +23,16 @@ Keys
                       Up / Down go to the next one, Enter or Space again returns to the list
   Esc                 back to the list, then to the --highlight proposal and the top of the table
   Tab                 move the keys to the changes list, the latest votes, and back to the table;
-                      there Up / Down, PgUp / PgDn, Home / End scroll the list, Enter or Space
-                      opens it on the whole screen, Esc goes back
+                      in the changes Up / Down, PgUp / PgDn, Home / End scroll, Enter or Space
+                      opens the list on the whole screen; in the latest votes they move the
+                      cursor and Enter or Space opens that vote in full (Up / Down: the next
+                      vote, Enter again: back); Esc goes back
   c / v               open the changes seen this session / the latest votes on the whole screen
   f                   fire a show
   Mouse               a click selects a proposal, a double click opens it, a click in the
                       details goes back, the wheel moves the selection; over the changes or the
-                      latest votes the wheel scrolls that list and a click on its title opens it;
+                      latest votes the wheel scrolls that list and a click on its title opens it,
+                      a click on a vote selects it and a double click opens it;
                       --no-mouse turns it off
                       (while it is on, hold Shift, or Option / Fn on a Mac, to select text)
 
@@ -105,6 +108,8 @@ TREND_N = 12          # points in the trend column
 DOUBLE_S = 0.45       # two clicks on a row within this time are a double click
 LISTS = ("changes", "votes")      # the two lists under the table that scroll and open on the whole screen
 WHEEL_STEP = 3        # list lines a wheel notch scrolls
+NODE_INFO_S = 600     # masternode list json (types, payments, PoSe score) is read again after this many seconds
+NODE_FIELDS = ("proTxHash", "pospenaltyscore", "lastpaidblock", "lastpaidtime", "payee", "votingaddress")
 
 
 def parse_args():
@@ -393,7 +398,9 @@ class State:
         self.trend = {}       # hash -> absY rebuilt from vote times over the last TREND_H hours
         self.votes = {}       # hash -> every current funding vote, oldest first: (time, outcome, weight, voter, vote hash)
         self.nodes = None     # enabled (masternodes, evonodes)
-        self.recent = []      # (time, hash, outcome, weight, vote hash, voter) of every current vote, newest first
+        self.recent = []      # (time, hash, outcome, weight, vote hash, voter) of every current vote, newest first,
+                              # and the RETURNS among them
+        self.returns = deque(maxlen=500)  # (time seen, "", "RETURN", weight, key, outpoint, proposals it has votes on)
         self.tempo_at = 0.0
         self.bt = TARGET_SPACING      # average block time over the last 48 blocks
         self.bt_day = TARGET_SPACING  # average over the last 576 blocks (about a day)
@@ -437,6 +444,12 @@ class State:
         self.scroll = {n: 0 for n in LISTS}       # first item shown of each list (0 = the newest)
         self.anchor = {n: None for n in LISTS}    # the item at the top of a scrolled list: it stays there when newer ones come
         self.boxes = {}       # list -> (title row, first item row, items shown, items in all) on the last frame
+        self.vsel = None      # vote hash (or RETURN key) of the selected line in the latest votes list
+        self.vitem = None     # that line, kept for when the vote is replaced
+        self.vdetail = False  # Enter opened the selected vote in full
+        self.vote_rows = {}   # screen row -> vote key in the latest votes list drawn last, for the mouse
+        self.node_info = {}   # collateral outpoint -> what masternode list json says about the node
+        self.node_info_at = 0.0
 
 
 def hm(ts, off):
@@ -1016,14 +1029,19 @@ def node_changes(rpc, st, now):
     if not isinstance(cur, dict):
         return
     cur = {clean(k): str(v) for k, v in cur.items()}
-    if any(k not in st.mn_type for k in cur):
+    if any(k not in st.mn_type for k in cur) or now - st.node_info_at >= NODE_INFO_S:
+        st.node_info_at = now
         try:
             full = rpc("masternode", "list", "json")
         except (RuntimeError, OSError):
             full = None
+        if isinstance(full, dict):
+            st.node_info = {}
         for k, v in (full if isinstance(full, dict) else {}).items():
-            evo = isinstance(v, dict) and str(v.get("type", "")).lower() == "evo"
-            st.mn_type[clean(k)] = "evonode" if evo else "masternode"
+            if not isinstance(v, dict):
+                continue
+            st.mn_type[clean(k)] = "evonode" if str(v.get("type", "")).lower() == "evo" else "masternode"
+            st.node_info[clean(k)] = {f: clean(str(v.get(f, ""))) for f in NODE_FIELDS}
         for k in cur:
             st.mn_type.setdefault(k, "node")             # not asked again
     old, st.mn_status = st.mn_status, cur
@@ -1057,6 +1075,11 @@ def node_changes(rpc, st, now):
                 txid, _, idx = k.partition("-")
                 each.append("%s…-%s%s" % (txid[:8], idx, " votes on %d" % voted[k] if voted.get(k) else ""))
             more = " +%d more" % (len(ks) - 3) if len(ks) > 3 else ""
+            if kind == "returned":       # the latest votes list shows them too, between the votes
+                back = [(now, "", "RETURN", 4 if st.mn_type.get(k) == "evonode" else 1, "return %s %d" % (k, now), k, voted.get(k, 0))
+                        for k in ks]
+                st.returns.extend(back)
+                st.recent = sorted(st.recent + back, reverse=True)
             st.events.append((now, "%s: %s  (%s%s)  enabled now %s evonodes, %s masternodes"
                               % (word, count, ", ".join(each), more, num(enabled[1]), num(enabled[0])), "", style))
     st.mn_type = {k: t for k, t in st.mn_type.items() if k in cur}
@@ -1295,7 +1318,7 @@ def scan_tempo(rpc, st, rows):
         ty6 += y6
         tn6 += n6
     st.tempo_tot = (c1, ty1, tn1, c6, ty6, tn6)
-    st.recent = sorted(recent, reverse=True)
+    st.recent = sorted(recent + list(st.returns), reverse=True)
     # first-seen time drives the fade; votes already there at start are not "new"
     st.seen = {e[4]: st.seen.get(e[4], now if st.scanned else 0.0) for e in st.recent}
     st.scanned = True
@@ -1419,16 +1442,76 @@ def scroll_list(st, name, key, page=None):
     return new != s
 
 
+def vote_keys(st):
+    """The latest votes list has the keys: it has the focus or the whole screen."""
+    return not st.detail and (st.expand == "votes" or (st.expand is None and st.focus == "votes"))
+
+
+def move_vote(st, key, step=0):
+    """Move the selected vote in the latest votes list. True when it moved."""
+    items = st.recent
+    if not items:
+        return False
+    n = st.boxes.get("votes", (0, 0, 1, 0))[2]
+    cur = next((i for i, v in enumerate(items) if v[4] == st.vsel), None) if st.vsel else None
+    if cur is None:                                  # nothing selected yet: the first line shown
+        new = min(st.scroll["votes"], len(items) - 1)
+    elif key in ("home", "end"):
+        new = 0 if key == "home" else len(items) - 1
+    else:
+        new = cur + {"up": -1, "down": 1, "pgup": -n, "pgdn": n}.get(key, step)
+    new = max(0, min(new, len(items) - 1))
+    st.vsel, st.vitem = items[new][4], items[new]
+    return new != cur
+
+
+def vote_detail_key(st, k, now):
+    """Keys in the details of a vote: up and down go to the next one, Enter, Esc or a click go back."""
+    if isinstance(k, tuple) and k[0] == "wheel":
+        return move_vote(st, None, k[2])
+    if isinstance(k, tuple):
+        t0 = st.clicked[1]
+        st.clicked = (None, now)
+        if now - t0 < DOUBLE_S:          # the second click of the double click that opened it
+            return False
+        st.vdetail = False
+        return True
+    if k in ("open", "esc"):
+        st.vdetail = False
+        return True
+    if k in ("up", "down", "pgup", "pgdn", "home", "end"):
+        return move_vote(st, k)
+    if k in LISTS:
+        st.vdetail = False
+        st.expand = None if st.expand == k else k
+        return True
+    return False
+
+
 def handle_key(st, rows, k, now):
     """One key or mouse event. True when the screen has to change."""
+    if st.vdetail:
+        return vote_detail_key(st, k, now)
     if isinstance(k, tuple) and k[0] == "wheel":
         name = st.expand or (None if st.detail else list_at(st, k[1]))
+        if name == "votes" and vote_keys(st):
+            return move_vote(st, None, WHEEL_STEP * k[2])
         if name:
             return scroll_list(st, name, None, WHEEL_STEP * k[2])
         return move_selection(st, rows, "up" if k[2] < 0 else "down")
     if isinstance(k, tuple):
         h0, t0 = st.clicked
-        if st.expand:                       # a click anywhere goes back; not the second click of the one that opened it
+        vk = None if st.detail else st.vote_rows.get(k[1])
+        if vk:                              # a vote: select it, a double click opens it
+            st.clicked = (vk, now)
+            if st.expand is None:
+                st.focus = "votes"
+            if vk == h0 and now - t0 < DOUBLE_S:
+                st.vdetail = True
+            st.vsel = vk
+            st.vitem = next((v for v in st.recent if v[4] == vk), st.vitem)
+            return True
+        if st.expand:                       # elsewhere a click goes back; not the second click of the one that opened it
             st.clicked = (None, now)
             if now - t0 < DOUBLE_S:
                 return False
@@ -1444,20 +1527,35 @@ def handle_key(st, rows, k, now):
         return click(st, k[1], now)
     if k in LISTS:
         st.detail, st.expand = False, (None if st.expand == k else k)
+        if st.expand == "votes" and st.vsel is None:
+            move_vote(st, None)                         # the cursor starts on the first line shown
         return True
     if k in ("tab", "backtab"):
         if st.detail:
             return False
         if st.expand:
             st.expand = LISTS[1 - LISTS.index(st.expand)]
+            if st.expand == "votes" and st.vsel is None:
+                move_vote(st, None)
             return True
         order = ["table"] + [n for n in LISTS if n in st.boxes]
         i = order.index(st.focus) if st.focus in order else 0
         st.focus = order[(i + (1 if k == "tab" else -1)) % len(order)]
+        if st.focus != "votes":
+            st.vsel = None
+        elif st.vsel is None:
+            move_vote(st, None)
         return True
     name = st.expand or (st.focus if st.focus in LISTS and not st.detail else None)
     if name is None:
         return move_selection(st, rows, k)
+    if name == "votes" and k == "open":         # the selected vote in full
+        if st.vsel is None:
+            move_vote(st, None)
+        if st.vsel is None:
+            return False
+        st.vdetail = True
+        return True
     if k == "open":
         st.expand = None if st.expand else name
         return True
@@ -1466,17 +1564,24 @@ def handle_key(st, rows, k, now):
             st.expand = None
         else:
             st.focus = "table"
+        if st.focus != "votes":
+            st.vsel = None
         return True
     if k in ("up", "down", "pgup", "pgdn", "home", "end"):
-        return scroll_list(st, name, k)
+        return move_vote(st, k) if name == "votes" else scroll_list(st, name, k)
     return False
 
 
-def list_window(st, name, items, key, n):
-    """The first item to show of one of the LISTS, n items at a time; a scrolled list keeps its place when newer ones come."""
+def list_window(st, name, items, key, n, sel=None):
+    """The first item to show of one of the LISTS, n items at a time; a scrolled list keeps its place when newer ones come,
+    and the selected item (its key `sel`) stays in view."""
     s, a = st.scroll[name], st.anchor[name]
     if s and a is not None:
         s = next((i for i, it in enumerate(items) if key(it) == a), s)
+    if sel is not None:
+        at = next((i for i, it in enumerate(items) if key(it) == sel), None)
+        if at is not None:
+            s = min(at, max(s, at - n + 1))
     s = max(0, min(s, len(items) - n))
     st.scroll[name] = s
     st.anchor[name] = key(items[s]) if s and items else None
@@ -1795,8 +1900,13 @@ def render(st, snap, args, paint, err=""):
         out.extend(panel(st, snap, args, paint, W, lw, ls, bt, off))
     out.append(banner(st.fx_label or "◆ NEW BLOCK %s ◆" % num(h), st.anim, W, paint) if st.anim is not None else "")
 
-    st.boxes = {}
-    st.view = "details" if st.detail else (st.expand or "")
+    st.boxes, st.vote_rows = {}, {}
+    st.view = "vote" if st.vdetail else ("details" if st.detail else (st.expand or ""))
+    if st.vdetail:
+        st.rowpos.clear()
+        st.lines = {}
+        out.extend(vote_details(st, snap, args, paint, W, max(1, H - 1 - len(out))))
+        return finish(st, snap, args, paint, out, W, H)
     if st.detail:
         sel = next((r for r in snap["rows"] if st.highlight and r["hash"].startswith(st.highlight)), None)
         if sel is not None:
@@ -1961,8 +2071,18 @@ def list_line(st, snap, args, paint, name, item, full):
         elif len(item) > 3:
             txt = paint(txt, *item[3])
         return "  %s  %s" % (stamp(ts) if full else hm(ts, off), txt)
-    t, hh, outc, w, vk, voter = item
+    t, hh, outc, w, vk, voter = item[:6]
     kind = "evonode" if w >= 4 else "masternode"
+    if outc == "RETURN":        # a node back from a PoSe ban, at the time this script saw it
+        age = now - t
+        txid, _, idx = voter.partition("-")
+        node = (clean(txid)[:12] if full else clean(txid)[:8]) + "…-" + clean(idx)
+        if full:
+            kind = "%-10s  %s" % (kind, node.ljust(16))
+        what = "%sback from a PoSe ban%s" % ("" if full else node + " ", ", votes on %d proposal%s" % (item[6], "s" if item[6] > 1 else "") if item[6] else "")
+        vl = "%s %-*s  %-7s %-2s %-10s  %s" % ("●" if age < FRESH_S else "↺", 18 if full else 12, stamp(t) if full else hm(t, off),
+                                              outc, "x%d" % w, kind, what)
+        return " " + paint(vl, *(("b", "green") if age < RECENT_S else ("green",)))
     oc = paint("%-7s" % outc, *(("green",) if outc == "yes" else (("red",) if outc == "no" else ("dim",))))
     nm = st.names.get(hh, hh[:8])
     nm = paint(nm, *hl_name) if (st.highlight and hh.startswith(st.highlight)) else nm
@@ -1985,7 +2105,8 @@ def list_line(st, snap, args, paint, name, item, full):
 def list_box(st, snap, args, paint, W, name, n, base, full=False):
     """One of the LISTS: its title and n items from where it is scrolled; the title at screen row `base`."""
     items, key = list_items(st, name)
-    first = list_window(st, name, items, key, n)
+    sel = st.vsel if name == "votes" and vote_keys(st) else None
+    first = list_window(st, name, items, key, n, sel)
     shown = items[first:first + n]
     st.boxes[name] = (base, base + 1, n, len(items))
     on = full or st.focus == name
@@ -1993,7 +2114,7 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
     if name == "changes":
         about = ("newest first, since %s" % hm(st.start, args.utc_offset), "since %s" % hm(st.start, args.utc_offset))
     elif full:
-        about = ("every current vote, newest first; time signed in the vote", "time signed in the vote")
+        about = ("every current vote and the nodes back from a PoSe ban, newest first; time signed in the vote", "time signed in the vote")
     else:
         about = ("time signed in the vote, +Nm = ahead of this clock; refreshes with the %d s scan" % args.tempo_every,
                  "time signed in the vote")
@@ -2003,10 +2124,16 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
         where = ("%d–%d of %d" % (first + 1, first + len(shown), len(items)) if shown else "none yet") + (" · " + where if where else "")
         hints = ["↑/↓, PgUp/PgDn, Home/End or the wheel: scroll · Tab: %s · Enter, Esc or a click: back"
                  % LIST_TEXT[LISTS[1 - LISTS.index(name)]][1].lower(), "↑/↓ PgUp/PgDn: scroll · Enter: back", "Enter: back"]
-    elif on:
+    if full and name == "votes":
+        hints = ["↑/↓, PgUp/PgDn, Home/End or the wheel: select · Enter or a double click: the vote in full · Tab: changes · Esc: back",
+                 "↑/↓: select · Enter: the vote in full · Esc: back", "Enter: vote · Esc: back"]
+    elif on and name == "votes":
+        hints = ["↑/↓, PgUp/PgDn or the wheel: select · Enter or a double click: the vote in full · v: whole screen · Esc: table",
+                 "↑/↓: select · Enter: the vote · Esc: table", "Esc: table"]
+    elif on and not full:
         hints = ["↑/↓, PgUp/PgDn or the wheel: scroll · Enter: whole screen · Tab: next · Esc: table",
                  "↑/↓: scroll · Enter: open · Esc: table", "Esc: table"]
-    else:
+    elif not full:
         hints = ["%s or a click here: whole screen, Tab: scroll" % name[0], "%s: open" % name[0]]
     hints = (hints if keys else []) + [""]
     title = lambda long, hint: (paint(("▶ " if on and not full else "") + LIST_TEXT[name][0 if long else 1], *(("b", "cyan") if on else ("b",)))
@@ -2015,10 +2142,108 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
     # a list that has the keys shows their hint first, the others their long title (the stream shows it)
     pairs = [(long, h) for h in hints for long in (True, False)] if on else [(long, h) for long in (True, False) for h in hints]
     out = [fitting(W, *[title(long, h) for long, h in pairs])]
-    out += [list_line(st, snap, args, paint, name, it, full) for it in shown]
+    for i, it in enumerate(shown):
+        line = list_line(st, snap, args, paint, name, it, full)
+        if name == "votes":
+            st.vote_rows[base + 1 + i] = it[4]
+            if sel is not None and it[4] == sel:
+                line = paint("▶" + plain(line)[1:], "b", "cyan")
+        out.append(line)
     if not shown:
         out.append(paint("  " + ("nothing seen yet" if name == "changes" else "votes not scanned yet"), "dim"))
     return out
+
+
+def vote_details(st, snap, args, paint, W, room):
+    """The selected line of the latest votes list in full, in place of the table: exactly `room` lines.
+
+    A vote: when it was signed and seen, the proposal it is on, the node that cast it and all of that node's current
+    votes. A RETURN line: the node and its votes.
+    """
+    now, off = snap["now"], args.utc_offset
+    zone = "UTC%+g" % off if off else "UTC"
+    when = lambda t: time.strftime("%Y-%m-%d %H:%M:%S ", time.gmtime(t + off * 3600)) + zone
+    stamp = lambda t: time.strftime("%m-%d %H:%M", time.gmtime(t + off * 3600))
+    pos = next((i for i, v in enumerate(st.recent) if v[4] == st.vsel), None)
+    item = st.recent[pos] if pos is not None else st.vitem
+    if item is None:
+        st.vdetail = False
+        return [paint("  no vote selected", "dim")] + [""] * (room - 1)
+    st.vitem = item
+    t, hh, outc, w, vk, voter = item[:6]
+    ret = outc == "RETURN"
+    kind = "evonode" if w >= 4 else "masternode"
+    colour = lambda o: ("green",) if o in ("yes", "RETURN") else (("red",) if o == "no" else ("dim",))
+    key = lambda k, v: paint("  %-12s" % k, "dim") + v
+
+    where = ("%d of %d" % (pos + 1, len(st.recent))) if pos is not None else "no longer current"
+    what = "back from a PoSe ban" if ret else "on " + st.names.get(hh, hh[:8])
+    title = "▶ %s  " % where + paint("%s x%d %s" % (outc.upper() if not ret else outc, w, kind), "b", *colour(outc)) + "  " + paint(what, "b")
+    hint = next((x for x in ("↑/↓: other votes · Enter, Esc or a click: back to the list", "Enter: back", "")
+                 if width(plain(title)) + 3 + len(x) < W), "")
+    body = [title + ("   " + paint(hint, "dim") if hint else "")]
+    if pos is None:
+        body.append(paint("  this vote is no longer in the node's list: the node voted again or left the list", "yellow"))
+
+    body += ["", paint("RETURN" if ret else "VOTE", "b")]
+    if ret:
+        body.append(key("seen", "%s, %s ago (the node's status went back to ENABLED)" % (when(t), ago(now - t))))
+    else:
+        ahead = int(t - now) // 60
+        body.append(key("signed", "%s, %s" % (when(t), "%d min ahead of this clock" % ahead if ahead >= 1 else ago(now - t) + " ago")))
+        seen = st.seen.get(vk, 0.0)
+        body.append(key("seen here", when(seen) if seen else "already there when the votes were first scanned"))
+        body.append(key("outcome", paint(outc, *colour(outc)) + ", weight %d (%s vote), signal funding" % (w, kind)))
+        body.append(key("vote hash", vk))
+        r = next((x for x in snap["rows"] if x["hash"] == hh), None)
+        body += ["", paint("PROPOSAL", "b")]
+        if r is None:
+            body.append(key("hash", hh + paint("  no longer in the node's list", "yellow")))
+        else:
+            good = r["status"] in ("FUND", "IN-TRIG")
+            body.append(key("name", r["name"]))
+            body.append(key("absY", "%d of %d  " % (r["abs"], snap["thr"]) + paint(r["status"], "green" if good else "yellow", "b")
+                            + ("  " + STATUS_TEXT[r["status"]] if r["status"] in STATUS_TEXT else "")))
+            body.append(key("votes", "yes %d · no %d · abstain %d (weighted)" % (r["yes"], r["no"], r["ab"])))
+            body.append(key("asks", "%s DASH%s" % (num(r["amount"], 2), " × %d payments" % r["npay"] if r.get("npay", 1) > 1 else "")))
+            body.append(key("hash", r["hash"]))
+
+    info = st.node_info.get(voter, {})
+    status = (st.mn_status or {}).get(voter)
+    body += ["", paint("NODE", "b")]
+    body.append(key("collateral", voter))
+    if info.get("proTxHash"):
+        body.append(key("proTxHash", info["proTxHash"]))
+    state = paint(status, "green" if status == "ENABLED" else "red", "b") if status else paint("not on the list", "yellow", "b")
+    pose = info.get("pospenaltyscore", "")
+    body.append(key("status", "%s %s%s" % (kind, state, ", PoSe penalty %s" % pose if pose not in ("", "0") else "")))
+    paid_t = int(info.get("lastpaidtime") or 0) if info.get("lastpaidtime", "").isdigit() else 0
+    if paid_t:
+        body.append(key("last paid", "block %s, %s (%s ago)" % (num(int(info.get("lastpaidblock") or 0)), stamp(paid_t), ago(now - paid_t))))
+    if info.get("payee"):
+        body.append(key("payee", info["payee"]))
+    if info.get("votingaddress"):
+        body.append(key("voting key", info["votingaddress"]))
+
+    mine = sorted(((v[0], ph, v[1], v[4]) for ph, vs in st.votes.items() for v in vs if v[3] == voter), reverse=True)
+    count = lambda o: sum(1 for m in mine if m[2] == o)
+    body += ["", paint("ITS CURRENT VOTES", "b") + paint("  %d: yes %d · no %d · abstain %d (newest first, %s)"
+                                                         % (len(mine), count("yes"), count("no"), count("abstain"), zone), "dim")]
+    if not mine:
+        body.append(paint("  none" if st.votes else "  votes not scanned yet", "dim"))
+    cell_w = 62
+    per_line = max(1, (W - 1) // cell_w)
+    left = max(0, room - len(body))
+    pick = mine[:left * per_line]
+    tall = -(-len(pick) // per_line) if pick else 0
+    for i in range(tall):
+        line = ""
+        for vt, ph, o, k in pick[i::tall]:
+            cell = "%s %s  %s %s" % ("▶" if k == vk else " ", stamp(vt), paint("%-7s" % o, *colour(o)), trunc(st.names.get(ph, ph[:8]), cell_w - 24))
+            cell = paint(plain(cell), "b", "cyan") if k == vk else cell
+            line += " " + cell + " " * max(0, cell_w - 1 - width(plain(cell)))
+        body.append(line.rstrip())
+    return (body + [""] * room)[:room]
 
 
 def panel(st, snap, args, paint, W, lw, ls, bt, off):

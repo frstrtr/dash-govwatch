@@ -94,11 +94,11 @@ the big digits.
 | `Home` / `End` | jump to the first / last proposal |
 | `Enter` or `Space` | open the selected proposal; the same key again returns to the list |
 | `Esc` | back to the list, then to the `--highlight` proposal and the top of the table |
-| `Tab` (`Shift-Tab` back) | move the keys to the changes seen this session, then to the latest votes, then back to the table; there `↑` / `↓`, `PgUp` / `PgDn` and `Home` / `End` scroll the list, `Enter` or `Space` opens it on the whole screen, `Esc` goes back |
+| `Tab` (`Shift-Tab` back) | move the keys to the changes seen this session, then to the latest votes, then back to the table; in the changes `↑` / `↓`, `PgUp` / `PgDn` and `Home` / `End` scroll and `Enter` or `Space` opens the list on the whole screen; in the latest votes they move a cursor and `Enter` or `Space` opens the vote under it in full (see [Vote details](#vote-details)); `Esc` goes back |
 | `c` / `v` | open the changes seen this session / the latest votes on the whole screen; the same key again returns (`Tab` there switches between the two) |
 | `f` | fire a show; `Esc` ends a running one |
 | `q` (or `Ctrl-C`) | quit; `Ctrl-Z` puts the view aside and `fg` brings it back |
-| mouse | a click selects a proposal, a double click opens it, a click in the details goes back to the list, the wheel moves the selection; over the changes or the latest votes the wheel scrolls that list, a click on its title opens it on the whole screen and a click there goes back |
+| mouse | a click selects a proposal, a double click opens it, a click in the details goes back to the list, the wheel moves the selection; over the changes or the latest votes the wheel scrolls that list, a click on its title opens it on the whole screen and a click there goes back, a click on a vote selects it and a double click opens it |
 
 While govwatch listens to the mouse, hold `Shift` (on a Mac usually `Option` or `Fn`) to select
 text in the terminal, or start it with `--no-mouse`.
@@ -142,9 +142,25 @@ enabled count after the change. The enabled count sets the funding threshold, so
 change usually comes with one of these lines. Dash Core keeps counting the votes of a banned
 node; the votes of a node that left the list are dropped.
 
-`LATEST VOTES` lists every current vote, newest first. Both lists scroll (`Tab`, the wheel) and
+`LATEST VOTES` lists every current vote, newest first, and between them a `RETURN` line for each
+node back from a PoSe ban (at the time govwatch saw it, with its weight and how many proposals it
+has votes on). Both lists scroll (`Tab`, the wheel) and
 open on the whole screen (`c`, `v`, or a click on the title), where the votes also show the date
 and the voter. A scrolled list holds its place while new lines come in; `Home` goes back to the newest.
+
+### Vote details
+
+In the latest votes (under the table after `Tab`, or on the whole screen after `v`) a cursor marks
+one line; `Enter` or `Space` opens it in full, `↑` / `↓` go to the next vote without leaving, and
+`Enter`, `Esc` or a click go back to the list:
+
+- the vote: when it was signed and when govwatch first saw it, outcome, weight and vote hash
+- its proposal: absY against the threshold, status, weighted counts, amount, hash
+- the node: collateral, proTxHash, type, status now (and its PoSe penalty), last payment, payee and
+  voting address, from `masternode list json` (read again every 10 minutes)
+- all current votes of that node, newest first, with the opened one marked
+
+A `RETURN` line opens the same page for the node that came back from a PoSe ban.
 
 ## Real-time updates (ZMQ)
 
