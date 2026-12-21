@@ -393,7 +393,9 @@ class State:
         self.trend = {}       # hash -> absY rebuilt from vote times over the last TREND_H hours
         self.votes = {}       # hash -> every current funding vote, oldest first: (time, outcome, weight, voter, vote hash)
         self.nodes = None     # enabled (masternodes, evonodes)
-        self.recent = []      # (time, hash, outcome, weight, vote hash, voter) of every current vote, newest first
+        self.recent = []      # (time, hash, outcome, weight, vote hash, voter) of every current vote, newest first,
+                              # and the RETURNS among them
+        self.returns = deque(maxlen=500)  # (time seen, "", "RETURN", weight, key, outpoint, proposals it has votes on)
         self.tempo_at = 0.0
         self.bt = TARGET_SPACING      # average block time over the last 48 blocks
         self.bt_day = TARGET_SPACING  # average over the last 576 blocks (about a day)
@@ -1057,6 +1059,11 @@ def node_changes(rpc, st, now):
                 txid, _, idx = k.partition("-")
                 each.append("%s…-%s%s" % (txid[:8], idx, " votes on %d" % voted[k] if voted.get(k) else ""))
             more = " +%d more" % (len(ks) - 3) if len(ks) > 3 else ""
+            if kind == "returned":       # the latest votes list shows them too, between the votes
+                back = [(now, "", "RETURN", 4 if st.mn_type.get(k) == "evonode" else 1, "return %s %d" % (k, now), k, voted.get(k, 0))
+                        for k in ks]
+                st.returns.extend(back)
+                st.recent = sorted(st.recent + back, reverse=True)
             st.events.append((now, "%s: %s  (%s%s)  enabled now %s evonodes, %s masternodes"
                               % (word, count, ", ".join(each), more, num(enabled[1]), num(enabled[0])), "", style))
     st.mn_type = {k: t for k, t in st.mn_type.items() if k in cur}
@@ -1295,7 +1302,7 @@ def scan_tempo(rpc, st, rows):
         ty6 += y6
         tn6 += n6
     st.tempo_tot = (c1, ty1, tn1, c6, ty6, tn6)
-    st.recent = sorted(recent, reverse=True)
+    st.recent = sorted(recent + list(st.returns), reverse=True)
     # first-seen time drives the fade; votes already there at start are not "new"
     st.seen = {e[4]: st.seen.get(e[4], now if st.scanned else 0.0) for e in st.recent}
     st.scanned = True
@@ -1961,8 +1968,18 @@ def list_line(st, snap, args, paint, name, item, full):
         elif len(item) > 3:
             txt = paint(txt, *item[3])
         return "  %s  %s" % (stamp(ts) if full else hm(ts, off), txt)
-    t, hh, outc, w, vk, voter = item
+    t, hh, outc, w, vk, voter = item[:6]
     kind = "evonode" if w >= 4 else "masternode"
+    if outc == "RETURN":        # a node back from a PoSe ban, at the time this script saw it
+        age = now - t
+        txid, _, idx = voter.partition("-")
+        node = (clean(txid)[:12] if full else clean(txid)[:8]) + "…-" + clean(idx)
+        if full:
+            kind = "%-10s  %s" % (kind, node.ljust(16))
+        what = "%sback from a PoSe ban%s" % ("" if full else node + " ", ", votes on %d proposal%s" % (item[6], "s" if item[6] > 1 else "") if item[6] else "")
+        vl = "%s %-*s  %-7s %-2s %-10s  %s" % ("●" if age < FRESH_S else "↺", 18 if full else 12, stamp(t) if full else hm(t, off),
+                                              outc, "x%d" % w, kind, what)
+        return " " + paint(vl, *(("b", "green") if age < RECENT_S else ("green",)))
     oc = paint("%-7s" % outc, *(("green",) if outc == "yes" else (("red",) if outc == "no" else ("dim",))))
     nm = st.names.get(hh, hh[:8])
     nm = paint(nm, *hl_name) if (st.highlight and hh.startswith(st.highlight)) else nm
@@ -1993,7 +2010,7 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
     if name == "changes":
         about = ("newest first, since %s" % hm(st.start, args.utc_offset), "since %s" % hm(st.start, args.utc_offset))
     elif full:
-        about = ("every current vote, newest first; time signed in the vote", "time signed in the vote")
+        about = ("every current vote and the nodes back from a PoSe ban, newest first; time signed in the vote", "time signed in the vote")
     else:
         about = ("time signed in the vote, +Nm = ahead of this clock; refreshes with the %d s scan" % args.tempo_every,
                  "time signed in the vote")
