@@ -14,7 +14,7 @@ The events in the demo are replayed, not real, and so are the miner tags (`--dem
 
 - **Read-only.** It only runs `dash-cli` queries (`getblockcount`, `getblockhash`,
   `getblockheader`, `getblock`, `getrawtransaction`, `getgovernanceinfo`, `getzmqnotifications`,
-  `gobject count / list / getcurrentvotes`, `masternode count`) and listens to the node's ZMQ
+  `gobject count / list / getcurrentvotes`, `masternode count / list`) and listens to the node's ZMQ
   notifications when they are set up. It never votes and never writes to the node.
 - **Real time.** With ZMQ, a new block, vote or governance object refreshes the
   view within about 2 s; `dash-cli` polling every 30 s stays as the fallback.
@@ -94,9 +94,11 @@ the big digits.
 | `Home` / `End` | jump to the first / last proposal |
 | `Enter` or `Space` | open the selected proposal; the same key again returns to the list |
 | `Esc` | back to the list, then to the `--highlight` proposal and the top of the table |
+| `Tab` (`Shift-Tab` back) | move the keys to the changes seen this session, then to the latest votes, then back to the table; there `↑` / `↓`, `PgUp` / `PgDn` and `Home` / `End` scroll the list, `Enter` or `Space` opens it on the whole screen, `Esc` goes back |
+| `c` / `v` | open the changes seen this session / the latest votes on the whole screen; the same key again returns (`Tab` there switches between the two) |
 | `f` | fire a show; `Esc` ends a running one |
 | `q` (or `Ctrl-C`) | quit; `Ctrl-Z` puts the view aside and `fg` brings it back |
-| mouse | a click selects a proposal, a double click opens it, a click in the details goes back to the list, the wheel moves the selection |
+| mouse | a click selects a proposal, a double click opens it, a click in the details goes back to the list, the wheel moves the selection; over the changes or the latest votes the wheel scrolls that list, a click on its title opens it on the whole screen and a click there goes back |
 
 While govwatch listens to the mouse, hold `Shift` (on a Mac usually `Option` or `Fn`) to select
 text in the terminal, or start it with `--no-mouse`.
@@ -124,6 +126,25 @@ like the table; `↑` / `↓` go to the next proposal without leaving the view:
 
 The history and the periods are rebuilt from the times of the current votes: when a node votes
 again, the node keeps only its newest vote, so the earlier one disappears from the past as well.
+
+### Changes and latest votes
+
+Under the table, `CHANGES SEEN THIS SESSION` lists what moved since the start (or since the last
+superblock): votes per proposal, threshold crossings, new and removed proposals and triggers, and
+masternodes and evonodes that change state:
+
+- `RETURNED from a PoSe ban`: a banned node is enabled again
+- `PoSe-BANNED`: an enabled node is banned
+- `new on the list` / `left the list`: a node registered, or its collateral was spent
+
+Each line names the nodes (collateral outpoint), how many proposals each has votes on, and the
+enabled count after the change. The enabled count sets the funding threshold, so a threshold
+change usually comes with one of these lines. Dash Core keeps counting the votes of a banned
+node; the votes of a node that left the list are dropped.
+
+`LATEST VOTES` lists every current vote, newest first. Both lists scroll (`Tab`, the wheel) and
+open on the whole screen (`c`, `v`, or a click on the title), where the votes also show the date
+and the voter. A scrolled list holds its place while new lines come in; `Home` goes back to the newest.
 
 ## Real-time updates (ZMQ)
 
