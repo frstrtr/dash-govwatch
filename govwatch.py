@@ -37,6 +37,7 @@ Keys
                       (while it is on, hold Shift, or Option / Fn on a Mac, to select text)
 
 Columns
+  NEW     before a name: submitted in the last 7 days (--new-days D, 0 = no marks)
   absY    yes minus no, weighted (an evonode vote counts 4); this is what funds
   run     change of absY since the script started ("run since" in the header)
   poll    change of absY since the previous refresh
@@ -122,6 +123,8 @@ def parse_args():
                     help="hours added to UTC for a local clock (default 0 = UTC only; keep 0 for screenshots and streams)")
     ap.add_argument("--cli", default="dash-cli", help="dash-cli command, e.g. \"dash-cli -datadir=/data\"")
     ap.add_argument("--rows", type=int, default=0, help="max proposal rows (default: fit the terminal)")
+    ap.add_argument("--new-days", type=float, default=7.0, metavar="D",
+                    help="mark proposals submitted in the last D days with NEW (default 7, 0 = no marks)")
     ap.add_argument("--csv", default="", help="append every refresh to this CSV file")
     ap.add_argument("--once", action="store_true", help="print one frame and exit")
     ap.add_argument("--no-color", action="store_true", help="plain text without colours")
@@ -148,6 +151,8 @@ def parse_args():
             ap.error("--%s needs at least 1 second" % name.replace("_", "-"))
     if args.rows < 0:
         ap.error("--rows can't be negative")
+    if not 0 <= args.new_days < float("inf"):
+        ap.error("--new-days needs a number of days, 0 or more")
     args.highlight = args.highlight.lower()
     if args.zmq not in ("auto", "off") and not all(re.fullmatch(r"(tcp://)?[^/]+:\d+", a.strip()) for a in args.zmq.split(",")):
         ap.error("--zmq takes auto, off or tcp://HOST:PORT[,...]")
@@ -1588,6 +1593,11 @@ def list_window(st, name, items, key, n, sel=None):
     return s
 
 
+def is_new(r, now, days):
+    """Submitted in the last `days` days, by the time in the proposal itself."""
+    return bool(r["created"]) and now - r["created"] < days * 86400
+
+
 def visible_rows(st, rows, n):
     """The rows to draw. Until a key is used: the first n, with the highlighted one kept in view at the bottom."""
     n = max(1, n)
@@ -1869,11 +1879,13 @@ def render(st, snap, args, paint, err=""):
                        "SB in %s blocks (~%s)  " % (num(ls), at(ls)) + paint(w_txt[1], *col),
                        "SB in %s  " % num(ls) + paint(w_txt[2], *col)))
     free = snap["budget"] - snap["alloc"]
-    out.append(fitting(W, "budget %s  allocated %s  free %s   threshold %d   proposals %d   triggers %d   votes %s   run since %s UTC"
-                       % (num(snap["budget"], 2), num(snap["alloc"], 2), num(free, 2), snap["thr"], len(snap["rows"]),
+    fresh = {r["hash"] for r in snap["rows"] if is_new(r, now, args.new_days)}
+    count = "%d%s" % (len(snap["rows"]), " (%d new)" % len(fresh) if fresh else "")
+    out.append(fitting(W, "budget %s  allocated %s  free %s   threshold %d   proposals %s   triggers %d   votes %s   run since %s UTC"
+                       % (num(snap["budget"], 2), num(snap["alloc"], 2), num(free, 2), snap["thr"], count,
                           len(snap["trigs"]), num(snap["votes"]), hm(st.start, 0)),
-                       "budget %s  free %s   threshold %d   proposals %d   triggers %d"
-                       % (num(snap["budget"]), num(free), snap["thr"], len(snap["rows"]), len(snap["trigs"])),
+                       "budget %s  free %s   threshold %d   proposals %s   triggers %d"
+                       % (num(snap["budget"]), num(free), snap["thr"], count, len(snap["trigs"])),
                        "threshold %d  free %s" % (snap["thr"], num(free))))
     mtxt, short = [], []
     if st.blk_miner:
@@ -1991,6 +2003,8 @@ def render(st, snap, args, paint, err=""):
         elif hl or home:
             base, fill, track, trend_s = ("magenta", "b"), ("magenta", "b"), ("magenta",), ("magenta",)
         name = paint("%-*s" % (name_w, trunc(r["name"], name_w)), *base)
+        if r["hash"] in fresh:
+            name = paint("NEW", "b", "green") + paint(" %-*s" % (name_w - 4, trunc(r["name"], name_w - 4)), *base)
         pays = "%d/%d" % (r["kpay"], r["npay"]) if r.get("npay", 1) > 1 else "·"
         nums = " %8s %5s %5d %5d %4d %3d %5s" % ("%.2f" % r["amount"] if r["amount"] < 100000 else "%.0f" % r["amount"],
                                              pays, r["abs"], r["yes"], r["no"], r["ab"], signed(r["drun"]))
@@ -2026,7 +2040,9 @@ def render(st, snap, args, paint, err=""):
     if len(rows) > len(shown) or st.keys:
         first = st.top if st.nav else 0
         above, below = first, len(rows) - len(shown) - first
-        more = " · ".join(x for x in ("▲ %d more above" % above if above > 0 else "", "▼ %d more below" % below if below > 0 else "") if x)
+        news = lambda part: " (%d new)" % n if (n := sum(1 for r in part if r["hash"] in fresh)) else ""
+        more = " · ".join(x for x in ("▲ %d more above%s" % (above, news(rows[:first])) if above > 0 else "",
+                                      "▼ %d more below%s" % (below, news([r for r in rows[first:] if r not in shown])) if below > 0 else "") if x)
         esc = ", Esc: back" if st.nav else ""
         hints = ["use --rows or a taller terminal"] if not st.keys else [
             "↑/↓ or click: select, Enter or double click: details, PgUp/PgDn: page" + esc, "↑/↓: select, Enter: details, PgUp/PgDn: page" + esc,
