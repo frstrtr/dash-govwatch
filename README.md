@@ -185,6 +185,7 @@ the script, so `pyzmq` is not needed.
 
 | Column | Meaning |
 |---|---|
+| `NEW` before a name | the proposal was submitted in the last 7 days (`--new-days D` changes that, `0` turns the marks off); the header and the "more above / below" line count the new ones, also those off the screen |
 | `absY` | yes minus no, weighted (an evonode vote counts 4); this is what funds |
 | `run` | change of absY since the script started; the start time is shown as `run since` in the header |
 | `poll` | change of absY since the previous refresh |
