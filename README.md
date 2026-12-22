@@ -2,8 +2,9 @@
 
 Live terminal view of Dash governance: every current proposal with its absolute
 yes votes against the funding threshold, the budget fill for the next
-superblock, a countdown to the superblock trigger cutoff, and the latest
-masternode / evonode votes.
+superblock, a countdown to the superblock trigger cutoff, the latest
+masternode / evonode votes, and what changed while you watch: new proposals,
+threshold crossings, nodes banned or back from a PoSe ban.
 
 ![govwatch](docs/screenshot.png)
 
@@ -18,6 +19,9 @@ The events in the demo are replayed, not real, and so are the miner tags (`--dem
   notifications when they are set up. It never votes and never writes to the node.
 - **Real time.** With ZMQ, a new block, vote or governance object refreshes the
   view within about 2 s; `dash-cli` polling every 30 s stays as the fallback.
+- **Every detail one key away.** `Enter` opens a proposal or a single vote in full, with the node
+  that cast it and all of its votes; the changes and the votes scroll and open on the whole screen
+  (see [Keys](#keys)).
 - **No dependencies.** Python 3 standard library only (tested with Python 3.12
   and Dash Core 24.0.7).
 - **Optional video stream.** `govstream.py` renders the same view in colour and
@@ -41,6 +45,7 @@ python3 govwatch.py --once --no-color                  # print one plain frame a
 python3 govwatch.py --csv gov.csv                      # also append every refresh to a CSV file
 python3 govwatch.py --interval 60 --tempo-every 600    # ask the node less often (defaults 30 s and 300 s)
 python3 govwatch.py --rows 20                          # show at most 20 proposals
+python3 govwatch.py --new-days 14                      # mark proposals of the last 14 days as NEW (default 7, 0 = off)
 python3 govwatch.py --once --color | less -R           # keep the colours in a pipe
 ```
 
@@ -67,7 +72,7 @@ Each event plays a short full-screen animation over the view (on a terminal, in
 | the `--highlight` proposal crosses | the biggest, flashing show |
 | voting deadline (trigger window opens) | crackling fireworks and a full-screen strobe |
 | superblock mined | the finale: flashing fireworks, strobe, and the superblock miner |
-| opening or closing the details | the letters fall and pile up at the bottom, as in the DOS virus Cascade; when the last one is down, the heap drops out of the screen and the letters of the new view fall in from above; any key skips it (terminal only) |
+| opening or closing the details, or a list on the whole screen | the letters fall and pile up at the bottom, as in the DOS virus Cascade; when the last one is down, the heap drops out of the screen and the letters of the new view fall in from above; any key skips it (terminal only) |
 
 | No vote | Superblock |
 |---|---|
@@ -144,9 +149,8 @@ node; the votes of a node that left the list are dropped.
 
 `LATEST VOTES` lists every current vote, newest first, and between them a `RETURN` line for each
 node back from a PoSe ban (at the time govwatch saw it, with its weight and how many proposals it
-has votes on). Both lists scroll (`Tab`, the wheel) and
-open on the whole screen (`c`, `v`, or a click on the title), where the votes also show the date
-and the voter. A scrolled list holds its place while new lines come in; `Home` goes back to the newest.
+has votes on). Both lists scroll (`Tab`, the wheel) and open on the whole screen (`c`, `v`, or a
+click on the title), where the votes also show the date and the voter. A scrolled list holds its place while new lines come in; `Home` goes back to the newest.
 
 ### Vote details
 
@@ -281,6 +285,20 @@ kill "$(cat govstream.pid)"
 `--fps` and `--bitrate` change the video, `--work-dir` the folder for its text layers (default `/dev/shm/govstream`).
 At the defaults (10 fps, 2500k cap) the stream uses about 1.6 Mbit/s upload,
 roughly 0.7 of a CPU core and 260 MB of memory.
+
+## Contributing
+
+Open a pull request against `main`. A check (`.github/workflows/attribution.yml`) reads its commits,
+title and description, and the commits that land on `main`. It fails on:
+
+- attribution lines: co-author, "assisted by" or session trailers, "generated with" lines, a robot emoji
+- an author or committer e-mail that is not a GitHub noreply address, or any other e-mail address in the text
+
+Run it on your branch before you push:
+
+```sh
+python3 .github/check_attribution.py origin/main..HEAD
+```
 
 ## License
 
