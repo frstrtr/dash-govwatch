@@ -101,6 +101,8 @@ the big digits.
 | `Esc` | back to the list, then to the `--highlight` proposal and the top of the table |
 | `Tab` (`Shift-Tab` back) | move the keys to the changes seen this session, then to the latest votes, then back to the table; in the changes `↑` / `↓`, `PgUp` / `PgDn` and `Home` / `End` scroll and `Enter` or `Space` opens the list on the whole screen; in the latest votes they move a cursor and `Enter` or `Space` opens the vote under it in full (see [Vote details](#vote-details)); `Esc` goes back |
 | `c` / `v` | open the changes seen this session / the latest votes on the whole screen; the same key again returns (`Tab` there switches between the two) |
+| `s` / `r` | in the latest votes on the whole screen: sort by the next column (time, vote, type, voter, proposal) / reverse the order; a click on a column title does the same |
+| `/` | in the latest votes: filter them (see [Sort and filter](#sort-and-filter)) |
 | `f` | fire a show; `Esc` ends a running one |
 | `q` (or `Ctrl-C`) | quit; `Ctrl-Z` puts the view aside and `fg` brings it back |
 | mouse | a click selects a proposal, a double click opens it, a click in the details goes back to the list, the wheel moves the selection; over the changes or the latest votes the wheel scrolls that list, a click on its title opens it on the whole screen and a click there goes back, a click on a vote selects it and a double click opens it |
@@ -151,6 +153,21 @@ node; the votes of a node that left the list are dropped.
 node back from a PoSe ban (at the time govwatch saw it, with its weight and how many proposals it
 has votes on). Both lists scroll (`Tab`, the wheel) and open on the whole screen (`c`, `v`, or a
 click on the title), where the votes also show the date and the voter. A scrolled list holds its place while new lines come in; `Home` goes back to the newest.
+
+### Sort and filter
+
+On the whole screen (`v`) the latest votes have column titles. `s` or a click on a title sorts by that
+column, `r` or a second click reverses the order; equal ones stay newest first.
+
+`/` filters while you type. A vote must match every word:
+
+- `yes`, `no`, `abstain`, `return`: the vote (`no` never matches a part of a name)
+- `evonode` (`evo`, `x4`), `masternode` (`mn`, `x1`): the node type
+- anything else: a part of the date (`12-24`), the voter or the proposal (its name or hash)
+
+For example `no evo orchard` leaves the No votes of evonodes on proposals with "orchard" in the name.
+`Enter` keeps the filter, `Esc` clears it. Sort and filter stay when you leave the list and come back;
+the list under the table always shows every vote, newest first.
 
 ### Vote details
 
