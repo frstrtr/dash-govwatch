@@ -1655,6 +1655,15 @@ def absy_chart(vals, thr, rows):
     return out
 
 
+def vote_line(paint, line, outcome, *style):
+    """A vote line in one style, except the word "no": it stays red."""
+    text = plain(line)
+    i = text.find(" no ") + 1 if outcome == "no" else 0
+    if not i:
+        return paint(text, *style)
+    return paint(text[:i], *style) + paint("no", "red", *(("b",) if "b" in style else ())) + paint(text[i + 2:], *style)
+
+
 def side_by_side(cells, tall, w):
     """Cells that fill columns of `tall` lines and width w, top to bottom, with a line between the columns."""
     cols = [cells[i:i + tall] for i in range(0, len(cells), tall)] if tall else []
@@ -1828,7 +1837,7 @@ def details(st, snap, r, args, paint, W, room, base):
             cell = "%s %s  %s %-13s %s" % ("●" if new else " ", stamp(t),
                                            paint("%-7s" % clean(o), *(("green",) if o == "yes" else (("red",) if o == "no" else ("dim",)))),
                                            "evonode x4" if w >= 4 else "masternode", clean(txid)[:12] + "…-" + clean(idx))
-            cells.append(paint(plain(cell), "b", "yellow") if new else cell)
+            cells.append(vote_line(paint, cell, o, "b", "yellow") if new else cell)
         body += side_by_side(cells, tall, 56)
     return (body + [""] * room)[:room]
 
@@ -2123,9 +2132,9 @@ def list_line(st, snap, args, paint, name, item, full):
         kind = "%-10s  %s" % (kind, (clean(txid)[:12] + "…-" + clean(idx)).ljust(16))
     vl = "%s %s  %s %-2s %-10s  %s" % ("●" if age < FRESH_S else " ", tt, oc, "x%d" % w, kind, nm)
     if age < FRESH_S:
-        vl = paint(plain(vl), "b", "yellow")
+        vl = vote_line(paint, vl, outc, "b", "yellow")
     elif age >= RECENT_S:
-        vl = paint(plain(vl), "dim")
+        vl = vote_line(paint, vl, outc, "dim")
     return " " + vl
 
 
@@ -2174,7 +2183,7 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
         if name == "votes":
             st.vote_rows[base + 1 + i] = it[4]
             if sel is not None and it[4] == sel:
-                line = paint("▶" + plain(line)[1:], "b", "cyan")
+                line = vote_line(paint, "▶" + plain(line)[1:], it[2], "b", "cyan")
         out.append(line)
     if not shown:
         out.append(paint("  " + ("nothing seen yet" if name == "changes" else "votes not scanned yet"), "dim"))
@@ -2266,7 +2275,7 @@ def vote_details(st, snap, args, paint, W, room):
     cells = []
     for vt, ph, o, k in pick:
         cell = "%s %s  %s %s" % ("▶" if k == vk else " ", stamp(vt), paint("%-7s" % o, *colour(o)), trunc(st.names.get(ph, ph[:8]), cell_w - 26))
-        cells.append(paint(plain(cell), "b", "cyan") if k == vk else cell)
+        cells.append(vote_line(paint, cell, o, "b", "cyan") if k == vk else cell)
     body += side_by_side(cells, tall, cell_w)
     return (body + [""] * room)[:room]
 
