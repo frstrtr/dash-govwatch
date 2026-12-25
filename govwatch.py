@@ -1655,6 +1655,19 @@ def absy_chart(vals, thr, rows):
     return out
 
 
+def side_by_side(cells, tall, w):
+    """Cells that fill columns of `tall` lines and width w, top to bottom, with a line between the columns."""
+    cols = [cells[i:i + tall] for i in range(0, len(cells), tall)] if tall else []
+    out = []
+    for i in range(tall):
+        line = ""
+        for n, col in enumerate(cols):
+            cell = col[i] if i < len(col) else ""
+            line += " " + cell + (" " * max(0, w - 3 - width(plain(cell))) + " │" if n < len(cols) - 1 else "")
+        out.append(line.rstrip())
+    return out
+
+
 def details(st, snap, r, args, paint, W, room, base):
     """The selected proposal in full, in place of the table: exactly `room` lines, the first one at screen row `base`."""
     now, thr, off, bt = snap["now"], snap["thr"], args.utc_offset, st.bt_day
@@ -1730,7 +1743,7 @@ def details(st, snap, r, args, paint, W, room, base):
             paint(line("yes", [c[1] or "·" for c in cols]), "green"), paint(line("no", [c[2] or "·" for c in cols]), "red"),
             line("absY", [signed(c[1] - c[2]) for c in cols])]
     if W >= 128:
-        table = [a + " " * max(2, 70 - len(plain(a))) + b for a, b in zip(table, gain)]
+        table = [a + " " * max(1, 69 - len(plain(a))) + "│" + b for a, b in zip(table, gain)]
     else:
         table = table + [""] + gain
 
@@ -1808,17 +1821,15 @@ def details(st, snap, r, args, paint, W, room, base):
         left_over = max(1, room - len(body))
         pick = votes[::-1][:left_over * per_line]
         tall = -(-len(pick) // per_line)
-        for i in range(tall):
-            line = ""
-            for t, o, w, voter, vk in pick[i::tall]:
-                new = now - st.seen.get(vk, 0.0) < FRESH_S
-                txid, _, idx = voter.partition("-")
-                cell = "%s %s  %s %-13s %s" % ("●" if new else " ", stamp(t),
-                                               paint("%-7s" % clean(o), *(("green",) if o == "yes" else (("red",) if o == "no" else ("dim",)))),
-                                               "evonode x4" if w >= 4 else "masternode", clean(txid)[:12] + "…-" + clean(idx))
-                cell = paint(plain(cell), "b", "yellow") if new else cell
-                line += " " + cell + " " * max(0, 55 - len(plain(cell)))
-            body.append(line.rstrip())
+        cells = []
+        for t, o, w, voter, vk in pick:
+            new = now - st.seen.get(vk, 0.0) < FRESH_S
+            txid, _, idx = voter.partition("-")
+            cell = "%s %s  %s %-13s %s" % ("●" if new else " ", stamp(t),
+                                           paint("%-7s" % clean(o), *(("green",) if o == "yes" else (("red",) if o == "no" else ("dim",)))),
+                                           "evonode x4" if w >= 4 else "masternode", clean(txid)[:12] + "…-" + clean(idx))
+            cells.append(paint(plain(cell), "b", "yellow") if new else cell)
+        body += side_by_side(cells, tall, 56)
     return (body + [""] * room)[:room]
 
 
@@ -2252,13 +2263,11 @@ def vote_details(st, snap, args, paint, W, room):
     left = max(0, room - len(body))
     pick = mine[:left * per_line]
     tall = -(-len(pick) // per_line) if pick else 0
-    for i in range(tall):
-        line = ""
-        for vt, ph, o, k in pick[i::tall]:
-            cell = "%s %s  %s %s" % ("▶" if k == vk else " ", stamp(vt), paint("%-7s" % o, *colour(o)), trunc(st.names.get(ph, ph[:8]), cell_w - 24))
-            cell = paint(plain(cell), "b", "cyan") if k == vk else cell
-            line += " " + cell + " " * max(0, cell_w - 1 - width(plain(cell)))
-        body.append(line.rstrip())
+    cells = []
+    for vt, ph, o, k in pick:
+        cell = "%s %s  %s %s" % ("▶" if k == vk else " ", stamp(vt), paint("%-7s" % o, *colour(o)), trunc(st.names.get(ph, ph[:8]), cell_w - 26))
+        cells.append(paint(plain(cell), "b", "cyan") if k == vk else cell)
+    body += side_by_side(cells, tall, cell_w)
     return (body + [""] * room)[:room]
 
 
