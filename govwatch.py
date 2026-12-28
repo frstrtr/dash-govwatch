@@ -43,6 +43,9 @@ Keys
                       and masternode (mn, x1) match the vote and the node type, anything else a
                       part of the date, voter or proposal; with a chosen column the text is for that
                       column (voter:0bbf); Enter keeps the filter, Esc clears it
+  a                   clear the alerts: a line with a sound when the --highlight proposal loses votes,
+                      crosses the threshold or changes its place in the budget or the triggers, and
+                      7 days, 3 days, 24, 6 and 1 hours before the cutoff (--no-bell: no sound)
   f                   fire a show
   The lines at the bottom always show the keys that work on the current screen.
   Mouse               a click selects a proposal, a double click opens it, a click in the
@@ -131,6 +134,7 @@ WHEEL_STEP = 3        # list lines a wheel notch scrolls
 NODE_INFO_S = 600     # masternode list json (types, payments, PoSe score) is read again after this many seconds
 ACTIVE_DAYS = 45      # a node that voted on anything in this time is likely to vote again
 HISTORY = "~/.local/share/govwatch/votes.jsonl"
+CUTOFF_H = (168, 72, 24, 6, 1)      # hours before the cutoff that raise an alert
 FORECAST_MIN = 5      # fewer comparable proposals than this make no forecast
 NODE_FIELDS = ("proTxHash", "pospenaltyscore", "lastpaidblock", "lastpaidtime", "payee", "votingaddress")
 
@@ -160,6 +164,8 @@ def parse_args():
     ap.add_argument("--frames", action="store_true", help="for a video feed: plain frames, each ended by a form feed")
     ap.add_argument("--no-mouse", action="store_true", help="leave the mouse to the terminal (plain text selection)")
     ap.add_argument("--no-anim", action="store_true", help="no new-block animation or fireworks")
+    ap.add_argument("--no-bell", action="store_true", help="alerts without the sound of the terminal")
+    ap.add_argument("--demo-alert", action="store_true", help="raise a test alert at start, to hear the sound")
     ap.add_argument("--demo-anim", dest="demo_fx", action="store_const", const="sizes",
                     help="play a small, a big and the biggest show once at start (same as --demo-fx sizes)")
     ap.add_argument("--demo-novote", default="", metavar="TEXT",
@@ -679,6 +685,10 @@ class State:
         self.txs = {}         # block hash -> what read_txs() found in it, for the blocks opened lately
         self.btop, self.bpage, self.brows = 0, 1, 0      # the opened block: first line shown, lines per page, lines in all
         self.block_note = ""  # what is still being read, or why it can't be
+        self.alerts = []      # (time, text, colour) until the a key clears them
+        self.ring = False     # an alert that has not sounded yet
+        self.watch = None     # the --highlight proposal at the last poll: (absY, threshold, status)
+        self.cut_left = None  # (superblock, hours to the cutoff) at the last poll
         self.scroll = {n: 0 for n in VIEWS}       # first item shown of each list (0 = the newest)
         self.anchor = {n: None for n in VIEWS}    # the item at the top of a scrolled list: it stays there when newer ones come
         self.boxes = {}       # list -> (title row, first item row, items shown, items in all) on the last frame
@@ -1511,10 +1521,57 @@ def poll(rpc, st):
 
     snap = dict(now=now, h=h, thr=thr, cycle=cycle, budget=budget, alloc=alloc, sb=sb, win=win, rows=rows,
                 trigs=tlist, votes=int(cnt.get("votes", 0)) if isinstance(cnt, dict) else 0)
+    check_alerts(st, snap)
     st.last = snap
     if fx:
         st.fx_queue.append(fx)
     return snap
+
+
+def check_alerts(st, snap):
+    """Raise an alert when the --highlight proposal loses votes, crosses the threshold, drops out of the budget or changes its place in
+    the triggers, and when the cutoff comes near. The first poll only takes the measure."""
+    def alert(text, colour):
+        st.alerts = (st.alerts + [(snap["now"], text, colour)])[-50:]
+        st.ring = True
+
+    sb, thr = snap["sb"], snap["thr"]
+    same = st.cut_left is not None and st.cut_left[0] == sb              # not across a superblock: everything starts anew there
+    r = next((r for r in snap["rows"] if st.home and r["hash"].startswith(st.home)), None)
+    new = (r["abs"], thr, r["status"].split()[0]) if r else None
+    if same and st.watch and not r:
+        alert("%s is gone from the list of the node" % st.names.get(st.home, st.home[:8]), "red")
+    elif same and st.watch and new != st.watch:
+        (was, was_thr, before), (now, _, status) = st.watch, new
+        stand = "absY %d of %d, %s" % (now, thr, "%d short" % (thr - now) if now < thr else "%d above" % (now - thr))
+        if (was >= was_thr) != (now >= thr):
+            alert("%s %s: %s" % (r["name"], "PASSED the threshold" if now >= thr else "FELL BELOW the threshold", stand), "green" if now >= thr else "red")
+        elif now < was:
+            alert("%s lost %d: %s" % (r["name"], was - now, stand), "red")
+        if status != before and status == "IN-TRIG":
+            alert("%s is in the leading trigger" % r["name"], "green")
+        elif status != before and before == "IN-TRIG":
+            alert("%s is no longer in the leading trigger" % r["name"], "red")
+        elif status != before and status == "not-in-T":
+            alert("%s is not in the leading trigger" % r["name"], "red")
+        elif status == "nobudget" and before == "FUND":
+            alert("%s has the votes but no longer fits the budget" % r["name"], "red")
+        elif status == "FUND" and before == "nobudget":
+            alert("%s fits the budget again" % r["name"], "green")
+    st.watch = new
+    blocks = snap["win"] - snap["h"]
+    left = blocks * st.bt_day / 3600.0
+    if same and st.cut_left[1] > 0:
+        note = ", %s has absY %d of %d" % (r["name"], r["abs"], thr) if r else ""
+        if blocks <= 0:
+            alert("CUTOFF: the trigger window is open" + note, "yellow")
+        else:
+            for h in reversed(CUTOFF_H):                 # only the nearest one when several are passed at once
+                if left <= h < st.cut_left[1]:
+                    alert("CUTOFF in about %s, %s blocks%s" % ("%d days" % (h // 24) if h > 24 else "%d h" % h, num(blocks), note), "yellow")
+                    break
+        left = min(left, st.cut_left[1])                 # the estimate moves back and forth: every step counts once
+    st.cut_left = (sb, left)
 
 
 def scan_tempo(rpc, st, rows):
@@ -1750,7 +1807,7 @@ KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"
            b"c": "changes", b"C": "changes", b"v": "votes", b"V": "votes",
            b"b": "blocks", b"B": "superblocks",
            b"s": "sort", b"S": "sort", b"r": "reverse", b"R": "reverse", b"/": "filter",
-           b"p": "voters", b"P": "voters", b"n": "silent", b"N": "silent", b"h": "left", b"l": "right", b"=": "only"}
+           b"a": "seen", b"A": "seen", b"p": "voters", b"P": "voters", b"n": "silent", b"N": "silent", b"h": "left", b"l": "right", b"=": "only"}
 ESC_SEQ = re.compile(rb"\x1b(\[[<0-9;]*[@-~]|O[@-~])")
 MOUSE = re.compile(rb"\[<(\d+);(\d+);(\d+)M")          # a button press in the SGR form: button; column; row
 
@@ -2122,6 +2179,9 @@ def vote_detail_key(st, k, now):
 
 def handle_key(st, rows, k, now):
     """One key or mouse event. True when the screen has to change."""
+    if k == "seen":
+        had, st.alerts = bool(st.alerts), []
+        return had
     rows = table_rows(st, rows)
     if st.who:
         if k not in VIEWS:
@@ -2722,6 +2782,8 @@ def key_help(st, args):
                    ("s", "sort by it" if col else "sort by the next column"), ("r", "reverse")] + ([("=", "only this " + col)] if col else [])
             out += [("/", "change the filter" if words else "filter")] + ([("Esc", "clear the filter" if words else "reset")] if words or moved else [])
             out += [("Tab", "to the lists")] + lists + move + ends
+    if st.alerts:
+        out = [("a", "clear the alert" + "s" * (len(st.alerts) > 1))] + out
     if not args.no_anim:
         out = [("Esc", "end the show")] + [(x[0].replace("/Esc", "").replace("Esc/", ""), x[1]) for x in out if x[0] != "Esc"] if st.anim is not None else out + [("f", "show")]
     if st.mouse:
@@ -2815,6 +2877,10 @@ def page(st, snap, args, paint, err, W, H):
         out.append("")
     if err:
         out.append(paint(err, "red", "b"))
+    if st.alerts and st.keys and not getattr(args, "frames", False):       # viewers of a stream can't clear it
+        when, text, colour = st.alerts[-1]
+        head, more = "⚠ %s " % hm(when, off), "   +%d earlier" % (len(st.alerts) - 1) if len(st.alerts) > 1 else ""
+        out.append(paint(head + trunc(text, max(8, W - 1 - width(head) - len(more))) + more, colour, "b"))
     if H >= 30 and W >= 100:
         out.extend(panel(st, snap, args, paint, W, lw, ls, bt, off))
     out.append(banner(st.fx_label or "◆ NEW BLOCK %s ◆" % num(h), st.anim, W, paint) if st.anim is not None else "")
@@ -3703,10 +3769,18 @@ def main():
             while news:
                 got, err = news.pop(0)
                 snap = got or snap
+            if st.ring:
+                st.ring = False
+                if tty and not args.no_bell:
+                    sys.stdout.write("\a")
             if snap is None:
                 if err or tty:
                     show(["waiting for dash-cli: " + err.replace("RPC error: ", "", 1) if err else "asking the node…"])
                 continue
+            if args.demo_alert and fresh and not err:
+                args.demo_alert = False
+                st.alerts.append((snap["now"], "TEST: this is how an alert looks and sounds", "yellow"))
+                sys.stdout.write("" if args.no_bell or not tty else "\a")
             if demo and fresh and not err:
                 if args.demo_miner:     # demo only: show this miner tag for the newest block and the last superblock
                     st.miners[snap["h"]] = st.miners[snap["sb"] - snap["cycle"]] = args.demo_miner

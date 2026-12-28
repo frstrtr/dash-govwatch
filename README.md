@@ -110,6 +110,7 @@ The lines at the bottom of the screen always show the keys that work right now; 
 | `s` / `r` | there: sort by the chosen column (again: reverse) / reverse the order; without a chosen column `s` takes the next one; a click on a column title sorts as well |
 | `=` | there: only the rows with the value under the cursor in the chosen column; the same again takes it back |
 | `/` | there: type a filter (see [Sort and filter](#sort-and-filter) and [the proposals](#sort-and-filter-the-proposals)) |
+| `a` | clear the alerts (see [Alerts](#alerts)) |
 | `f` | fire a show; `Esc` ends a running one |
 | `q` (or `Ctrl-C`) | quit; `Ctrl-Z` puts the view aside and `fg` brings it back |
 | mouse | a click selects a proposal, a double click opens it, a click in the details goes back to the list, the wheel moves the selection; over the changes or the latest votes the wheel scrolls that list, a click on its title opens it on the whole screen and a click there goes back, a click on a vote selects it and a double click opens it |
@@ -221,6 +222,17 @@ voter, on this proposal or of this day. It adds up over the columns, and `=` aga
 For example `no evo orchard` leaves the No votes of evonodes on proposals with "orchard" in the name.
 `Enter` keeps the filter, `Esc` clears it. Sort and filter stay when you leave the list and come back;
 the list under the table always shows every vote, newest first.
+
+### Alerts
+
+A line at the top and the sound of the terminal tell when something needs a look:
+
+- the `--highlight` proposal loses votes, passes the threshold or falls below it (the threshold moves
+  too), no longer fits the budget, or enters or leaves the leading trigger
+- the cutoff is 7 days, 3 days, 24 hours, 6 hours or 1 hour away, or the trigger window opens
+
+The line stays until `a` clears it. `--no-bell` turns the sound off, `--demo-alert` raises a test
+alert at start. The sound comes from your terminal, also over ssh; some terminals have it switched off.
 
 ### Sort and filter the proposals
 
