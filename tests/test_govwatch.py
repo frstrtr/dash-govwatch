@@ -376,7 +376,7 @@ class Blocks(Case):
 
 class Screen(Case):
     KEYS = (b"\x1b[B", b"\x1b[A", b"\x1b[6~", b"\x1b[5~", b"\x1b[F", b"\x1b[H", b"\x1b[C", b"\x1b[D", b"s", b"r", b"=", b"/", b"x", b"\x7f", b"\r", b"\x1b", b" ", b" ", b"\t", b"\t", b"\x1b[Z",
-            b"c", b"v", b"b", b"B", b"p", b"n", b"\x1b[<0;5;9M", b"\x1b[<64;5;9M", b"\x1b[<65;5;20M", b"a", b"f")
+            b"c", b"v", b"b", b"B", b"p", b"n", b"\x1b[<0;5;9M", b"\x1b[<64;5;9M", b"\x1b[<65;5;20M", b"a", b"h", b"f")
 
     def test_no_view_breaks_at_any_size(self):
         """Every key from every view; screen() checks the width and height of each frame."""
@@ -388,6 +388,37 @@ class Screen(Case):
                     v.feed(view)
                     for k in self.KEYS:
                         v.feed(k)
+
+    def test_h_gives_the_whole_screen_to_the_view(self):
+        for size in SIZES:
+            for view in (b"", b"\r", b"c", b"v", b"B", b"p", b"v\r"):
+                with self.subTest(size=size, view=view):
+                    v = View(self.node)
+                    v.size(*size)
+                    v.feed(view)
+                    full = v.screen()
+                    bar = len(g.key_bar(v.st, v.args, g.Paint(False), *size))
+                    self.assertTrue(full[-1].endswith("q quit"))
+                    self.assertTrue(full[-bar - 1].startswith("updated"))
+                    v.feed(b"h")
+                    bare = v.screen()
+                    self.assertTrue(bare[-1].startswith("h shows the keys · updated"))        # one line instead of the bar
+                    self.assertFalse(any("q quit" in x for x in bare))
+                    v.feed(b"h")
+                    self.assertEqual(v.screen(), full)
+
+    def test_more_lines_without_the_keys(self):
+        v = self.view()
+        v.size(157, 40)
+        v.feed(b"v")
+        lines = lambda: sum(1 for x in v.screen() if "example-" in x)
+        bar, before = len(g.key_bar(v.st, v.args, g.Paint(False), 157, 40)), lines()
+        self.assertGreaterEqual(bar, 2)
+        v.feed(b"h")
+        self.assertEqual(lines(), before + bar)
+        v.feed(b"/h")                                           # typed, it belongs to the filter
+        self.assertEqual((v.st.vfilter, v.st.bare), ("h", True))
+        self.assertTrue(v.screen()[-1].startswith("Enter keeps the filter   Esc clears it"))
 
     def test_names_from_the_network(self):
         h = self.node.propose("evil\x1b[31m\x1b]0;title\x07\x9b2J\r\n漢字🎉" + "ю" * 40, 1)

@@ -35,7 +35,7 @@ Keys
   c / v               open the changes seen this session / the latest votes on the whole screen
   b / B               the recent blocks / the superblocks on the whole screen, with the same keys
                       to sort and filter; numbers and dates also take > and < (gap>10 used<90)
-  Left / Right        the proposal table and the lists on the whole screen: choose a column (h / l too)
+  Left / Right        the proposal table and the lists on the whole screen: choose a column
   s / r               there: sort by the chosen column, again: reverse the order; without a chosen
                       one s takes the next column (a click on a column title sorts as well)
   =                   there: only the rows with the value under the cursor in the chosen column
@@ -48,7 +48,8 @@ Keys
                       crosses the threshold or changes its place in the budget or the triggers, and
                       7 days, 3 days, 24, 6 and 1 hours before the cutoff (--no-bell: no sound)
   f                   fire a show
-  The lines at the bottom always show the keys that work on the current screen.
+  h                   hide the lines at the bottom with the keys that work on the current screen, and
+                      show them again (--hide-keys: start without them)
   Mouse               a click selects a proposal, a double click opens it, a click in the
                       details goes back, the wheel moves the selection; over the changes or the
                       latest votes the wheel scrolls that list and a click on its title opens it,
@@ -165,6 +166,7 @@ def parse_args():
     ap.add_argument("--frames", action="store_true", help="for a video feed: plain frames, each ended by a form feed")
     ap.add_argument("--no-mouse", action="store_true", help="leave the mouse to the terminal (plain text selection)")
     ap.add_argument("--no-anim", action="store_true", help="no new-block animation or fireworks")
+    ap.add_argument("--hide-keys", action="store_true", help="start without the lines that show the keys; h brings them back")
     ap.add_argument("--no-bell", action="store_true", help="alerts without the sound of the terminal")
     ap.add_argument("--demo-alert", action="store_true", help="raise a test alert at start, to hear the sound")
     ap.add_argument("--demo-anim", dest="demo_fx", action="store_const", const="sizes",
@@ -686,6 +688,7 @@ class State:
         self.txs = {}         # block hash -> what read_txs() found in it, for the blocks opened lately
         self.btop, self.bpage, self.brows = 0, 1, 0      # the opened block: first line shown, lines per page, lines in all
         self.block_note = ""  # what is still being read, or why it can't be
+        self.bare = False     # the lines with the keys are hidden
         self.alerts = []      # (time, text, colour) until the a key clears them
         self.ring = False     # an alert that has not sounded yet
         self.watch = None     # the --highlight proposal at the last poll: (absY, threshold, status)
@@ -1808,7 +1811,7 @@ KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"
            b"c": "changes", b"C": "changes", b"v": "votes", b"V": "votes",
            b"b": "blocks", b"B": "superblocks",
            b"s": "sort", b"S": "sort", b"r": "reverse", b"R": "reverse", b"/": "filter",
-           b"a": "seen", b"A": "seen", b"p": "voters", b"P": "voters", b"n": "silent", b"N": "silent", b"h": "left", b"l": "right", b"=": "only"}
+           b"a": "seen", b"A": "seen", b"p": "voters", b"P": "voters", b"n": "silent", b"N": "silent", b"h": "help", b"H": "help", b"?": "help", b"=": "only"}
 ESC_SEQ = re.compile(rb"\x1b(\[[<0-9;]*[@-~]|O[@-~])")
 MOUSE = re.compile(rb"\[<(\d+);(\d+);(\d+)M")          # a button press in the SGR form: button; column; row
 
@@ -2183,6 +2186,9 @@ def handle_key(st, rows, k, now):
     if k == "seen":
         had, st.alerts = bool(st.alerts), []
         return had
+    if k == "help":
+        st.bare = not st.bare
+        return True
     rows = table_rows(st, rows)
     if st.who:
         if k not in VIEWS:
@@ -2718,7 +2724,11 @@ def details(st, snap, r, args, paint, W, room, base):
 
 
 def footer(st, snap, args, paint, W):
-    return clip_ansi((paint(st.note, "yellow", "b") + paint(" · ", "dim") if st.note else "") + paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
+    hint = ""
+    if st.bare and st.keys and not getattr(args, "frames", False):
+        keys = (("Enter", "keeps the filter"), ("Esc", "clears it")) if st.typing else (("h", "shows the keys"),)
+        hint = "   ".join(paint(k, "b", "cyan") + " " + what for k, what in keys) + paint(" · ", "dim")
+    return clip_ansi(hint + (paint(st.note, "yellow", "b") + paint(" · ", "dim") if st.note else "") + paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
                            % (hms(snap["now"], args.utc_offset), zmq_status(st), args.interval, args.tempo_every,
                               "" if getattr(args, "frames", False) else "" if st.keys else " · Ctrl-C quits"), "dim"), W - 1)
 
@@ -2797,8 +2807,10 @@ def key_bar(st, args, paint, W, H):
     """The lines at the bottom with every key that works now. What has no room is left out from the end, never q."""
     if not st.keys or getattr(args, "frames", False):            # viewers of a stream can't press a key
         return []
+    if st.bare:                                                  # the footer says how to get them back
+        return []
     items, most = key_help(st, args), max(1, min(3, H // 12))
-    last = [] if st.typing else [("q", "quit")]                  # a typed q goes into the filter
+    last = [] if st.typing else [("h", "hide the keys"), ("q", "quit")]      # typed, they go into the filter
     while True:
         lines, at = [""], 0
         for key, what in items + last:
@@ -2881,6 +2893,7 @@ def page(st, snap, args, paint, err, W, H):
     if st.alerts and st.keys and not getattr(args, "frames", False):       # viewers of a stream can't clear it
         when, text, colour = st.alerts[-1]
         head, more = "⚠ %s " % hm(when, off), "   +%d earlier" % (len(st.alerts) - 1) if len(st.alerts) > 1 else ""
+        more += "   a clears" if st.bare else ""
         out.append(paint(head + trunc(text, max(8, W - 1 - width(head) - len(more))) + more, colour, "b"))
     if H >= 30 and W >= 100:
         out.extend(panel(st, snap, args, paint, W, lw, ls, bt, off))
@@ -3510,6 +3523,7 @@ def main():
     st.fx_256 = sys.stdout.isatty() and not args.frames
     st.ascii_tags = args.frames
     st.keys = tty and sys.stdin.isatty()
+    st.bare = args.hide_keys
     wake, keyed, resized, cue = (threading.Event() for _ in range(4))
     cues, votes_due, added = set(), [False], [0]
     try:
