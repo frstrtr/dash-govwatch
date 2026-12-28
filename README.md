@@ -92,6 +92,8 @@ the big digits.
 
 ## Keys
 
+The lines at the bottom of the screen always show the keys that work right now; they change with the view.
+
 | Key | What it does |
 |---|---|
 | `↑` / `↓` (or `k` / `j`) | select another proposal; the table scrolls with the selection, so proposals below the screen come into view |

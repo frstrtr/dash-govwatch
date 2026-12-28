@@ -40,6 +40,7 @@ Keys
                       part of the date, voter or proposal; with a chosen column the text is for that
                       column (voter:0bbf); Enter keeps the filter, Esc clears it
   f                   fire a show
+  The lines at the bottom always show the keys that work on the current screen.
   Mouse               a click selects a proposal, a double click opens it, a click in the
                       details goes back, the wheel moves the selection; over the changes or the
                       latest votes the wheel scrolls that list and a click on its title opens it,
@@ -487,7 +488,8 @@ class State:
         self.nav = False      # the keys moved the selection: the table is a scrolling window
         self.top = 0          # first row of that window
         self.page = 10        # rows in it at the last render
-        self.keys = False     # the arrow keys work here (shown as a hint)
+        self.keys = False     # the arrow keys work here (the key bar shows them)
+        self.mouse = False    # and the mouse
         self.detail = False   # Enter opened the selected proposal in place of the table
         self.lines = {}       # screen row -> proposal hash in the table drawn last, for the mouse
         self.clicked = (None, 0.0)   # (hash, time) of the last click on a row
@@ -1962,10 +1964,7 @@ def details(st, snap, r, args, paint, W, room, base):
 
     # title and the bar to the threshold
     title = "▶ %d of %d  %s" % (snap["rows"].index(r) + 1, len(snap["rows"]), r["name"])
-    hints = ("↑/↓: other proposals, Enter, Space or a click: back to the list", "Enter or a click: back", "Enter: back", "")
-    free = W - 1 - len(title) - 3 - len(s) - 3
-    head = [paint(title, *mark) + "   " + paint(s, "green" if good else "yellow", "b")
-            + "   " + paint(next(x for x in hints if len(x) <= max(0, free)), "dim")]
+    head = [paint(title, *mark) + "   " + paint(s, "green" if good else "yellow", "b")]
     left = "absY %d of %d " % (r["abs"], thr)
     if need:
         tail = " %d%%   %d short: %d evonode or %d masternode votes" % (100 * r["abs"] // thr, need, (need + 3) // 4, need)
@@ -2140,7 +2139,7 @@ def details(st, snap, r, args, paint, W, room, base):
 def footer(st, snap, args, paint, W):
     return clip_ansi((paint(st.note, "yellow", "b") + paint(" · ", "dim") if st.note else "") + paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
                            % (hms(snap["now"], args.utc_offset), zmq_status(st), args.interval, args.tempo_every,
-                              "" if getattr(args, "frames", False) else " · q quits" if st.keys else " · Ctrl-C quits"), "dim"), W - 1)
+                              "" if getattr(args, "frames", False) else "" if st.keys else " · Ctrl-C quits"), "dim"), W - 1)
 
 
 def finish(st, snap, args, paint, out, W, H):
@@ -2164,8 +2163,69 @@ def fitting(W, *texts):
     return next((t for t in texts if width(plain(t)) < W), texts[-1])
 
 
+def key_help(st, args):
+    """The keys that work on this screen, the most useful ones first: (key, what it does)."""
+    back = [("Enter/Esc", "back")]
+    move, ends = [("PgUp/PgDn", "page")], [("Home/End", "first/last")]
+    lists = [("c", "changes"), ("v", "all votes")]
+    if st.typing:
+        return [("Enter", "keep the filter"), ("Esc", "all votes"), ("Backspace", "delete"), ("Ctrl-U", "empty"), ("↑/↓", "select")]
+    if st.vdetail:
+        out = [("↑/↓", "other votes")] + back + move + ends + lists
+    elif st.expand == "votes":
+        only = [("=", "only this %s" % ("day" if st.vcol == "time" else st.vcol))] if st.vcol else []
+        out = [("↑/↓", "select"), ("Enter", "open the vote"), ("←/→", "column"), ("s", "sort by it" if st.vcol else "sort by the next column"),
+               ("r", "reverse")] + only + [("/", "change the filter" if st.vfilter else "filter")]
+        out += ([("Esc", "all votes"), ("v", "back")] if st.vfilter else [("Esc/v", "back")]) + [("Tab", "changes")] + move + ends
+    elif st.expand:
+        out = [("↑/↓", "scroll")] + back + [("Tab", "votes")] + move + ends
+    elif st.detail:
+        out = [("↑/↓", "other proposals")] + back + move + ends + lists
+    else:
+        votes = ("Space", "votes on all proposals" if st.vone else "votes on this proposal only")
+        if st.focus == "votes":
+            out = [("↑/↓", "select"), ("Enter", "open the vote"), votes, ("/", "filter"), ("v", "whole screen"), ("Esc", "table"),
+                   ("Tab", "next list"), ("c", "changes")] + move + ends
+        elif st.focus == "changes":
+            out = [("↑/↓", "scroll"), ("Enter", "whole screen"), ("Esc", "table"), ("Tab", "next list"), ("v", "all votes")] + move + ends
+        else:
+            out = [("↑/↓", "select"), ("Enter", "details"), votes, ("Tab", "to the lists")] + lists + ([("Esc", "reset")] if st.nav else []) + move + ends
+    if not args.no_anim:
+        out = [("Esc", "end the show")] + [(x[0].replace("/Esc", "").replace("Esc/", ""), x[1]) for x in out if x[0] != "Esc"] if st.anim is not None else out + [("f", "show")]
+    if st.mouse:
+        inside = st.detail or st.vdetail or st.expand == "changes"
+        out += ([("Click", "back")] if inside else [("Click", "select"), ("Double click", "open")]) + [("Wheel", "scroll"), ("Shift/Option+drag", "copy text")]
+    return out
+
+
+def key_bar(st, args, paint, W, H):
+    """The lines at the bottom with every key that works now. What has no room is left out from the end, never q."""
+    if not st.keys or getattr(args, "frames", False):            # viewers of a stream can't press a key
+        return []
+    items, most = key_help(st, args), max(1, min(3, H // 12))
+    last = [] if st.typing else [("q", "quit")]                  # a typed q goes into the filter
+    while True:
+        lines, at = [""], 0
+        for key, what in items + last:
+            w = len(key) + 1 + len(what)
+            if at and at + 3 + w > W - 1:
+                lines.append("")
+                at = 0
+            lines[-1] += ("   " if at else "") + paint(key, "b", "cyan") + " " + what
+            at += (3 if at else 0) + w
+        if len(lines) <= most or not items:
+            return lines[:most]
+        items = items[:-1]
+
+
 def render(st, snap, args, paint, err=""):
+    """The whole screen: the page and under it the keys."""
     W, H = shutil.get_terminal_size((140, 45))
+    bar = key_bar(st, args, paint, W, H)
+    return page(st, snap, args, paint, err, W, H - len(bar)) + bar
+
+
+def page(st, snap, args, paint, err, W, H):
     off = args.utc_offset
     now = snap["now"]
     h = snap["h"]
@@ -2352,19 +2412,15 @@ def render(st, snap, args, paint, err=""):
             line = line_of([(ch, EPIC["row"] + ";" + (code or EPIC["text"])) for ch, code in cells])
         out.append(line)
     st.lines = {pos[0]: hh for hh, pos in st.rowpos.items()}
-    if len(rows) > len(shown) or st.keys:
+    if len(rows) > len(shown):
         first = st.top if st.nav else 0
         above, below = first, len(rows) - len(shown) - first
         news = lambda part: " (%d new)" % n if (n := sum(1 for r in part if r["hash"] in fresh)) else ""
         more = " · ".join(x for x in ("▲ %d more above%s" % (above, news(rows[:first])) if above > 0 else "",
                                       "▼ %d more below%s" % (below, news([r for r in rows[first:] if r not in shown])) if below > 0 else "") if x)
-        esc = ", Esc: back" if st.nav else ""
-        hints = ["use --rows or a taller terminal"] if not st.keys else [
-            "↑/↓ or click: select, Enter or double click: details, PgUp/PgDn: page" + esc, "↑/↓: select, Enter: details, PgUp/PgDn: page" + esc,
-            "↑/↓: select, Enter: details" + esc, "↑/↓, Enter" + esc]
         more = "    " + more + ("   " if more else "")
-        if not getattr(args, "frames", False):      # viewers of a stream can't press a key
-            more += "(%s)" % next((x for x in hints if len(more) + len(x) + 2 < W), hints[-1])
+        if not st.keys and not getattr(args, "frames", False):      # viewers of a stream can't change the size
+            more += "(use --rows or a taller terminal)"
         out.append(paint(trunc(more.rstrip(), W - 1), "dim"))
 
     out.extend(trig_lines)
@@ -2440,7 +2496,6 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
     shown = items[first:first + n]
     st.boxes[name] = (base, base + 1 + heads, n, len(items))
     on = full or st.focus == name
-    keys = st.keys and not getattr(args, "frames", False)       # viewers of a stream can't press a key
     if name == "changes":
         about = ("newest first, since %s" % hm(st.start, args.utc_offset), "since %s" % hm(st.start, args.utc_offset))
     elif full:
@@ -2453,46 +2508,19 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
                                    if len(items) > first + len(shown) else "") if x)
     if full:
         where = ("%d–%d of %d" % (first + 1, first + len(shown), len(items)) if shown else "none") + (" · " + where if where else "")
-        hints = ["↑/↓, PgUp/PgDn, Home/End or the wheel: scroll · Tab: %s · Enter, Esc or a click: back"
-                 % LIST_TEXT[LISTS[1 - LISTS.index(name)]][1].lower(), "↑/↓ PgUp/PgDn: scroll · Enter: back", "Enter: back"]
     one = not full and name == "votes" and st.vone and st.highlight
-    other = "Space: all proposals" if one else "Space: only the selected proposal"
-    if full and name == "votes":
-        esc = "Esc: all votes" if st.vfilter else "Esc: back"
-        only = "=: only this %s · " % ("day" if st.vcol == "time" else st.vcol) if st.vcol else ""
-        hints = ["↑/↓: select · Enter: the vote in full · ←/→: column · s: sort · r: reverse · %s/: filter · " % only + esc,
-                 "Enter: the vote · ←/→: column · s: sort · %s/: filter · " % only + esc, "←/→: column · s: sort · %s/: filter · " % only + esc,
-                 "←/→: column · s: sort · %s/: filter" % only, "←/→: column · s · = · /", "←/→: column"]
-    elif on and name == "votes":
-        hints = ["↑/↓, PgUp/PgDn or the wheel: select · Enter or a double click: the vote in full · %s · v: whole screen · Esc: table" % other,
-                 "↑/↓: select · Enter: the vote · %s · Esc: table" % other, "↑/↓: select · Enter: the vote · Esc: table", "Esc: table"]
-    elif on and not full:
-        hints = ["↑/↓, PgUp/PgDn or the wheel: scroll · Enter: whole screen · Tab: next · Esc: table",
-                 "↑/↓: scroll · Enter: open · Esc: table", "Esc: table"]
-    elif name == "votes" and not full:
-        hints = ["%s · v or a click here: whole screen · Tab: scroll" % other, "%s · v: open" % other, "Space: %s" % ("all" if one else "selected"), "v: open"]
-    elif not full:
-        hints = ["%s or a click here: whole screen, Tab: scroll" % name[0], "%s: open" % name[0]]
-    hints = (hints if keys else []) + [""]
     head = ["LATEST VOTES on " + st.names.get(next((r["hash"] for r in snap["rows"] if r["hash"].startswith(st.highlight)), ""), "?")] * 2 if one else LIST_TEXT[name]
-    title = lambda long, hint: (paint(("▶ " if on and not full else "") + head[0 if long else 1], *(("b", "cyan") if on else ("b",)))
-                                + paint(" (%s)" % about[0 if long else 1], "dim" if on else "b") + ("  " + paint(where, "cyan") if where else "")
-                                + ("  " + paint(hint, "dim") if hint else ""))
-    # a list that has the keys shows their hint first, the others their long title (the stream shows it)
-    pairs = [(long, h) for h in hints for long in (True, False)] if on else [(long, h) for long in (True, False) for h in hints]
-    if name == "votes" and not on and keys:              # how to switch the list matters more than the long title
-        pairs = [(long, h) for part in (hints[:2], hints[2:]) for long in (True, False) for h in part]
-    out = [fitting(W, *[title(long, h) for long, h in pairs])]
+    title = lambda long: (paint(("▶ " if on and not full else "") + head[0 if long else 1], *(("b", "cyan") if on else ("b",)))
+                                + paint(" (%s)" % about[0 if long else 1], "dim" if on else "b") + ("  " + paint(where, "cyan") if where else ""))
+    # a list that has the keys keeps its title short, the others say more (the stream shows it)
+    out = [title(False) if on else fitting(W, title(True), title(False))]
     if heads:
         if st.typing or st.vfilter:
             text = paint("  FILTER ", "b", "cyan") + paint(st.vfilter, "b", "yellow") + (paint("▏", "b") if st.typing else "")
             count = "  " + paint("%s of %s votes" % (num(len(items)), num(len(st.recent))), "cyan")
-            only = "=: only this %s · " % ("day" if st.vcol == "time" else st.vcol) if st.vcol else ""
-            tips = ["Enter: keep it · Esc: all votes · words: yes no abstain return evonode masternode, or part of a date, voter or proposal",
-                    "yes no evonode masternode, part of a voter or proposal · Enter · Esc", "Enter: keep · Esc: all"] if st.typing else \
-                   ["Enter: the vote in full · ←/→: column · s: sort · r: reverse · %s/: change · Esc: all votes" % only,
-                    "←/→: column · s: sort · %s/: change · Esc: all votes" % only, "/: change · Esc: all votes", "Esc: all"]
-            out = [fitting(W, *[text + count + "  " + paint(t, "dim") for t in tips], text + count, text)]
+            tips = ["words: yes no abstain return evonode masternode, or part of a date, voter or proposal",
+                    "yes no evonode masternode, or part of a voter or proposal", ""] if st.typing else [""]
+            out = [fitting(W, *[text + count + ("  " + t if t else "") for t in tips], text)]
         st.vhead, line = base + 1, ""
         for col, at, _, big_first in VOTE_COLS:
             mark = ("▼" if big_first != st.vsort[1] else "▲") if col == st.vsort[0] else ""
@@ -2538,9 +2566,7 @@ def vote_details(st, snap, args, paint, W, room):
     where = ("%d of %d" % (pos + 1, len(votes))) if pos is not None else "no longer current"
     what = "back from a PoSe ban" if ret else "on " + st.names.get(hh, hh[:8])
     title = "▶ %s  " % where + paint("%s x%d %s" % (outc.upper() if not ret else outc, w, kind), "b", *colour(outc)) + "  " + paint(what, "b")
-    hint = next((x for x in ("↑/↓: other votes · Enter, Esc or a click: back to the list", "Enter: back", "")
-                 if width(plain(title)) + 3 + len(x) < W), "")
-    body = [title + ("   " + paint(hint, "dim") if hint else "")]
+    body = [title]
     if pos is None:
         body.append(paint("  this vote is no longer in the node's list: the node voted again or left the list", "yellow"))
 
@@ -2737,7 +2763,7 @@ def main():
         """Take the terminal over, or give it back as it was. Straight to the descriptor: a signal can land inside a write."""
         if not tty:
             return
-        mouse = st.keys and not args.no_mouse
+        mouse = st.mouse = st.keys and not args.no_mouse
         try:
             if on:
                 if saved:
