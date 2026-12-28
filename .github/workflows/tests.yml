@@ -10,12 +10,15 @@ permissions:
 
 jobs:
   unittest:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.8", "3.12", "3.x"]      # the oldest one that knows :=, the one of the README, the newest
+        include:
+          - {python: "3.8", os: ubuntu-22.04}       # the oldest one that knows :=; newer images don't have it
+          - {python: "3.12", os: ubuntu-latest}     # the one of the README
+          - {python: "3.x", os: ubuntu-latest}      # the newest
     name: tests (${{ matrix.python }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
