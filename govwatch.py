@@ -2,8 +2,9 @@
 """govwatch.py - live terminal view of Dash governance proposals and votes.
 
 Read-only. It only runs dash-cli queries: getblockcount, getblockhash,
-getblockheader, getblock, getrawtransaction (coinbase of new blocks),
-getgovernanceinfo, gobject count / list / getcurrentvotes, masternode count / list.
+getblockheader, getblock, getblockstats, getrawtransaction (coinbase of a block),
+getgovernanceinfo, getsuperblockbudget, getzmqnotifications,
+gobject count / list / getcurrentvotes, masternode count / list / payments.
 It never votes and never writes to the node. Python standard library only.
 
   python3 govwatch.py                 live view, refresh every 30 s, Ctrl-C quits
@@ -1927,14 +1928,14 @@ VOTE_COLS = (("time", 3, lambda st, v: v[0], True),
              ("voter", 46, lambda st, v: v[5], False),
              ("proposal", 64, lambda st, v: (not v[1], st.names.get(v[1], v[1]).lower(), v[1]), False))
 # the same for the blocks and the superblocks; their lines are dicts of what col_values() shows
-BLOCK_COLS = (("height", 3, lambda st, b: b[1], True), ("time", 13, lambda st, b: b[0], True), ("gap", 30, lambda st, b: b[5]["gap"], True),
-              ("pool", 40, lambda st, b: b[2].lower(), False), ("txs", 56, lambda st, b: b[5]["txs"], True),
-              ("size", 64, lambda st, b: b[5]["size"], True), ("fees", 75, lambda st, b: b[5]["fees"], True),
-              ("lock", 88, lambda st, b: b[5]["lock"], False), ("miner", 96, lambda st, b: b[5]["miner"].lower(), False))
+BLOCK_COLS = (("height", 3, lambda st, b: b[1], True), ("time", 13, lambda st, b: b[0], True), ("gap", 34, lambda st, b: b[5]["gap"], True),
+              ("pool", 40, lambda st, b: b[2].lower(), False), ("txs", 58, lambda st, b: b[5]["txs"], True),
+              ("size", 67, lambda st, b: b[5]["size"], True), ("fees", 78, lambda st, b: b[5]["fees"], True),
+              ("lock", 85, lambda st, b: b[5]["lock"], False), ("miner", 93, lambda st, b: b[5]["miner"].lower(), False))
 SUPER_COLS = (("height", 3, lambda st, b: b[1], True), ("time", 13, lambda st, b: b[0], True), ("count", 32, lambda st, b: b[5]["count"], True),
-              ("paid", 42, lambda st, b: b[5]["paid"], True), ("budget", 54, lambda st, b: b[5]["budget"], True),
-              ("used", 66, lambda st, b: b[5]["used"], True), ("unused", 74, lambda st, b: b[5]["unused"], True),
-              ("pool", 86, lambda st, b: b[2].lower(), False), ("miner", 102, lambda st, b: b[5]["miner"].lower(), False))
+              ("paid", 45, lambda st, b: b[5]["paid"], True), ("budget", 55, lambda st, b: b[5]["budget"], True),
+              ("used", 66, lambda st, b: b[5]["used"], True), ("unused", 76, lambda st, b: b[5]["unused"], True),
+              ("pool", 85, lambda st, b: b[2].lower(), False), ("miner", 101, lambda st, b: b[5]["miner"].lower(), False))
 
 
 STATUS_ORDER = ("IN-TRIG", "FUND", "not-in-T", "nobudget", "short", "later", "ended")
@@ -3315,7 +3316,7 @@ def who_page(st, snap, r, args, paint, W, room):
         at = enough(groups, need) if need else None
         about = ["  weight %s on %s addresses: enabled nodes that voted on another proposal in the last %d days, but not on this one"
                  % (num(sum(g[0] for g in groups)), num(len(groups)), ACTIVE_DAYS),
-                 "  %d short: yes votes of the first %d addresses would be enough" % (need, at) if at else
+                 "  %d short: yes votes of the first %s would be enough" % (need, "%d addresses" % at if at > 1 else "address") if at else
                  ("  %d short: more than all of them together" % need if need else "  it is %d above the threshold" % (r["abs"] - snap["thr"]))]
         head = "  %4s  %s  %6s  %6s  %-11s  %11s  %s" % ("#", "voting address".ljust(size), "weight", "sum", "last vote", "yes/no cast", "nodes")
         for i, (w, a, e, m, last, yes, no) in enumerate(groups):

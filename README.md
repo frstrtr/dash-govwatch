@@ -14,8 +14,9 @@ threshold crossings, nodes banned or back from a PoSe ban.
 The events in the demo are replayed, not real, and so are the miner tags (`--demo-miner`).
 
 - **Read-only.** It only runs `dash-cli` queries (`getblockcount`, `getblockhash`,
-  `getblockheader`, `getblock`, `getrawtransaction`, `getgovernanceinfo`, `getzmqnotifications`,
-  `gobject count / list / getcurrentvotes`, `masternode count / list`) and listens to the node's ZMQ
+  `getblockheader`, `getblock`, `getblockstats`, `getrawtransaction`, `getgovernanceinfo`,
+  `getsuperblockbudget`, `getzmqnotifications`, `gobject count / list / getcurrentvotes`,
+  `masternode count / list / payments`) and listens to the node's ZMQ
   notifications when they are set up. It never votes and never writes to the node.
 - **Real time.** With ZMQ, a new block, vote or governance object refreshes the
   view within about 2 s; `dash-cli` polling every 30 s stays as the fallback.
@@ -242,12 +243,16 @@ sorts too. A word looks into the name, hash, status, address and url. A column t
 `absy>300`, `no<50`, `dash>100`, `status:short`. The `#` stays the rank by absY. The details and the
 pages of the voters go through the rows in the order shown. `Esc` clears the filter, then the sort.
 
+![The proposals that are short of votes, by the DASH they ask for](docs/screenshot-filter.png)
+
 ### Blocks and superblocks
 
 `b` lists the recent blocks: height, time, gap to the block before, pool, transactions, size, fees,
 ChainLock and the text in the coinbase. `B` lists the last 36 superblocks: how many payments, the
 DASH paid, the budget, the share used and what was left, and the pool that mined them. The line under
 the title sums up what is listed: the share of each pool, the usual gap, or the money paid.
+
+![The last superblocks](docs/screenshot-superblocks.png)
 
 Both sort and filter like the votes. The columns take numbers too: `gap>10` (minutes), `txs>50`,
 `size>20` (kB), `pool:viabtc`, `used<90`, `time>2026`. `Enter` opens a block:
@@ -409,6 +414,13 @@ Run it on your branch before you push:
 
 ```sh
 python3 .github/check_attribution.py origin/main..HEAD
+```
+
+The tests need neither a node nor a network. They run against a made-up node (`tests/fakenode.py`), with
+Python 3.8, 3.12 and the newest one on GitHub (`.github/workflows/tests.yml`), in about half a minute:
+
+```sh
+python3 -m unittest discover -s tests
 ```
 
 ## License

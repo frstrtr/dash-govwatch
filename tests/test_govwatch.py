@@ -1,0 +1,514 @@
+"""Tests of govwatch.py against a made-up node. Run from the repository: python3 -m unittest discover -s tests
+
+Expected numbers are worked out by hand from the made-up votes (see example() in fakenode.py), never copied from the program.
+"""
+import contextlib
+import fcntl
+import io
+import json
+import os
+import pty
+import re
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.dirname(HERE), HERE]
+import fakenode  # noqa: E402
+import govwatch as g  # noqa: E402
+
+PROGRAM = os.path.join(os.path.dirname(HERE), "govwatch.py")
+SIZES = ((240, 60), (200, 60), (157, 54), (120, 40), (100, 40), (80, 24), (60, 24), (40, 12))
+# every command that govwatch may send; none of them changes anything on a node
+READ_ONLY = {"getblockcount", "getblockhash", "getblockheader", "getblock", "getrawtransaction", "getblockstats", "getsuperblockbudget", "getgovernanceinfo",
+             "getzmqnotifications", "gobject count", "gobject list", "gobject getcurrentvotes", "masternode count", "masternode list", "masternode payments"}
+
+
+def command(call):
+    return " ".join(call[:2]) if call[0] in ("gobject", "masternode") else call[0]
+
+
+class View:
+    """govwatch without a terminal: feed() takes what a terminal sends, screen() gives the lines without colours."""
+
+    def __init__(self, node, *options):
+        with mock.patch.object(sys, "argv", ["govwatch", "--zmq", "off", "--history", "off"] + list(options)):
+            self.args = g.parse_args()
+        self.node, self.clock = node, 1000.0
+        self.st = g.State()
+        self.st.start, self.st.keys, self.st.mouse = time.time(), True, True
+        self.size(157, 54)
+        self.poll()
+        g.find_home(self.st, self.snap["rows"], self.args.highlight)
+        self.scan()
+
+    def size(self, columns, lines):
+        self.columns, self.lines = columns, lines
+
+    def poll(self):
+        self.snap = g.poll(self.node, self.st)
+        return self.snap
+
+    def scan(self):
+        g.scan_tempo(self.node, self.st, self.snap["rows"])
+
+    def raw(self):
+        with mock.patch.dict(os.environ, COLUMNS=str(self.columns), LINES=str(self.lines)):
+            return g.render(self.st, self.snap, self.args, g.Paint(True))
+
+    def screen(self):
+        lines = [g.plain(x) for x in self.raw()]
+        assert len(lines) <= self.lines, "%d lines on a screen of %d" % (len(lines), self.lines)
+        for x in lines:
+            assert g.width(x) < self.columns, "too wide for %d: %r" % (self.columns, x)
+        return lines
+
+    def feed(self, data):
+        keys, rest = g.split_keys(data, True)
+        assert not rest, rest
+        for k in keys:
+            self.clock += 1
+            if k[0] == "char":
+                if self.st.typing:
+                    g.type_filter(self.st, k[1])
+                    self.screen()
+                    continue
+                k = g.KEY_CHR.get(k[1])
+            if k:
+                g.handle_key(self.st, self.snap["rows"], k, self.clock)
+                self.screen()
+        return self
+
+    def row(self, name):
+        return next(r for r in self.snap["rows"] if r["name"] == name)
+
+    def table(self):
+        """The names in the order of the table."""
+        return [r["name"].replace("example-", "") for r in g.table_rows(self.st, self.snap["rows"])]
+
+    def votes(self):
+        return g.votes_shown(self.st)
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.node, self.ids = fakenode.example(time.time())
+
+    def view(self, *options):
+        return View(self.node, *options)
+
+    def assertOnScreen(self, view, text):
+        self.assertIn(text, "\n".join(view.screen()))
+
+
+class Rules(Case):
+    def test_threshold_exactly_below_and_above(self):
+        v = self.view()
+        self.assertEqual(v.snap["thr"], 40)                     # (200 + 50 * 4) / 10
+        self.assertEqual((v.row("example-bridge")["abs"], v.row("example-bridge")["status"]), (40, "FUND"))        # 44 - 4, exactly at it
+        self.assertEqual((v.row("example-lamp")["abs"], v.row("example-lamp")["status"]), (39, "short 1"))
+        self.node.vote(self.ids["lamp"], "yes", [39, 40])       # 41, one above; 60 + 40 are taken: no room for its 5 DASH
+        self.node.budget = 105.0
+        v.poll()
+        self.assertEqual((v.row("example-lamp")["abs"], v.row("example-lamp")["status"]), (41, "FUND"))
+
+    def test_an_evonode_counts_four(self):
+        v = self.view()
+        self.assertEqual(v.row("example-bridge")["yes"], 44)    # 11 evonodes
+        self.node.vote(self.ids["bridge"], "no", [200])         # one changes its mind: 40 yes, 8 no
+        v.poll()
+        r = v.row("example-bridge")
+        self.assertEqual((r["yes"], r["no"], r["abs"]), (40, 8, 32))
+        self.assertTrue(any(text.startswith("-4Y +4N") and "absY 32" in text for _, text, _ in v.st.events), list(v.st.events))
+        v.scan()                                                # that vote and the four older ones of the last hour
+        self.assertEqual(v.st.tempo[self.ids["bridge"]][:4], (0, 4, 0, 4))
+        self.node.vote(self.ids["bridge"], "no", [201], ago=60)
+        v.scan()
+        self.assertEqual(v.st.tempo[self.ids["bridge"]][:4], (0, 8, 0, 8))
+
+    def test_a_banned_node_moves_the_threshold_not_the_votes(self):
+        v = self.view()
+        self.node.status[205] = "POSE_BANNED"                   # 396 / 10 = 39; it voted for the bridge
+        v.poll()
+        self.assertEqual(v.snap["thr"], 39)
+        self.assertEqual(v.row("example-bridge")["abs"], 40)
+        self.assertNotIn("short", v.row("example-lamp")["status"])
+        self.assertTrue(any("threshold 40 → 39" in e[1] for e in v.st.events))
+        self.assertTrue(any("PoSe-BANNED" in e[1] and "enabled now 49 evonodes, 200 masternodes" in e[1] for e in v.st.events), list(v.st.events))
+        self.node.status[205] = "ENABLED"
+        v.poll()
+        self.assertEqual(v.snap["thr"], 40)
+        self.assertTrue(any("RETURNED from a PoSe ban" in e[1] for e in v.st.events))
+        self.assertEqual(len(v.st.returns), 1)
+
+    def test_equal_votes_the_greater_hash_first(self):
+        names = self.view().table()
+        self.assertEqual(names, ["garden", "library", "bridge", "lamp", "twin-b", "twin-a", "past", "future"])      # bb… before aa…
+
+    def test_a_proposal_that_does_not_fit_is_passed_over(self):
+        v = self.view()
+        self.assertEqual(v.row("example-library")["status"], "nobudget")                                             # 60 + 50 > 100
+        self.assertEqual(v.row("example-bridge")["status"], "FUND")                                                  # 60 + 40 = 100
+        self.assertEqual(v.snap["alloc"], 100.0)
+        self.node.budget = 99.99
+        v.poll()
+        self.assertEqual(v.row("example-bridge")["status"], "nobudget")
+        self.assertEqual(v.snap["alloc"], 60.0)
+
+    def test_payment_window_has_two_hours_of_slack(self):
+        at = time.time() + 500 * g.TARGET_SPACING               # the next superblock as Dash Core estimates it
+        for name, start, end, status in (("early", 7100, 90000, "short 40"), ("too-early", 7300, 90000, "later"),
+                                         ("late", -90000, -7100, "short 40"), ("too-late", -90000, -7300, "ended")):
+            h = self.node.propose(name, 1)
+            data = json.loads(self.node.proposals[h]["DataString"])
+            data.update(start_epoch=int(at + start), end_epoch=int(at + end))
+            self.node.proposals[h]["DataString"] = json.dumps(data)
+            with self.subTest(name):
+                self.assertEqual(self.view().row(name)["status"], status)
+
+    def test_paid_and_missed_payments(self):
+        v = self.view()
+        v.feed(b"/past\r\r")
+        text = "\n".join(v.screen())
+        self.assertIn("1 paid, 10.00 DASH", text)
+        self.assertIn("1 missed, 10.00 DASH", text)
+        self.assertRegex(text, r"#1 \S+ paid")
+        self.assertRegex(text, r"#2 \S+ missed")
+
+    def test_the_leading_trigger_decides(self):
+        v = self.view()
+        names = [self.ids["garden"], self.ids["library"]]
+        self.node.triggers = {"cc" * 32: {"AbsoluteYesCount": 30, "YesCount": 30, "NoCount": 0, "DataString": json.dumps(
+            {"event_block_height": 21000, "proposal_hashes": "|".join(names), "payment_addresses": "a|b", "payment_amounts": "60|50"})}}
+        v.poll()
+        self.assertEqual([v.row("example-" + n)["status"] for n in ("garden", "library", "bridge", "lamp")], ["IN-TRIG", "IN-TRIG", "not-in-T", "short 1"])
+
+    def test_a_new_superblock_starts_the_tracking_anew(self):
+        v = self.view()
+        self.node.tip = 21000
+        v.poll()
+        self.assertEqual(v.snap["sb"], 22000)
+        self.assertTrue(any("SUPERBLOCK 21,000 mined" in e[1] for e in v.st.events))
+        self.assertTrue(all(r["drun"] == 0 for r in v.snap["rows"]))
+
+
+class Alerts(Case):
+    def alerts(self, v):
+        before = len(v.st.alerts)
+        v.poll()
+        return [text for _, text, _ in v.st.alerts[before:]]
+
+    def test_votes_and_threshold_of_the_highlighted_proposal(self):
+        v = self.view("--highlight", self.ids["bridge"][:8])
+        self.assertEqual(self.alerts(v), [])
+        self.node.vote(self.ids["garden"], "no", [0])           # another proposal
+        self.assertEqual(self.alerts(v), [])
+        self.node.vote(self.ids["bridge"], "yes", [100])        # 45 - 3 = 42
+        self.assertEqual(self.alerts(v), [])
+        self.node.vote(self.ids["bridge"], "no", [100])         # 40 again
+        self.assertEqual(self.alerts(v), ["example-bridge lost 2: absY 40 of 40, 0 above"])
+        self.node.vote(self.ids["bridge"], "abstain", [200])    # 36
+        self.assertIn("example-bridge FELL BELOW the threshold: absY 36 of 40, 4 short", self.alerts(v))
+        self.node.vote(self.ids["bridge"], "yes", [200])
+        self.assertIn("example-bridge PASSED the threshold: absY 40 of 40, 0 above", self.alerts(v))
+        self.assertOnScreen(v, "example-bridge PASSED")
+        v.feed(b"a")
+        self.assertNotIn("PASSED", "\n".join(v.screen()[:8]))
+
+    def test_the_cutoff_comes_near(self):
+        v = self.view()                                         # 400 blocks of 150 s: 16.7 h
+        self.assertEqual(self.alerts(v), [])
+        self.node.tip = 20900 - 144                             # exactly 6 h
+        self.assertEqual(self.alerts(v), ["CUTOFF in about 6 h, 144 blocks"])
+        self.assertEqual(self.alerts(v), [])
+        self.node.tip = 20900 - 24
+        self.assertEqual(self.alerts(v), ["CUTOFF in about 1 h, 24 blocks"])
+        self.node.tip = 20900
+        self.assertEqual(self.alerts(v), ["CUTOFF: the trigger window is open"])
+
+
+class Table(Case):
+    def test_sort_by_every_column(self):
+        v = self.view()
+        raw = {"rank": lambda r: r["rank"], "proposal": lambda r: r["name"], "dash": lambda r: r["amount"], "absy": lambda r: r["abs"], "yes": lambda r: r["yes"],
+               "no": lambda r: r["no"], "ab": lambda r: r["ab"]}
+        v.screen()
+        for name, start in list(v.st.table_at.items()):
+            seen = []
+            for turn in range(2):
+                v.feed(b"\x1b[<0;%d;%dM" % (start + 2, v.st.vhead + 1))
+                v.clock += 5
+                with self.subTest(column=name, turn=turn):
+                    rows = g.table_rows(v.st, v.snap["rows"])
+                    self.assertEqual(len(rows), 8)
+                    if name in raw:
+                        got = [raw[name](r) for r in rows]
+                        self.assertIn(got, (sorted(got), sorted(got, reverse=True)))
+                        seen.append(got)
+            if name in raw:
+                self.assertEqual(seen[0], seen[1][::-1], name)          # the second click turns the order round
+        v.feed(b"\x1b\x1b")
+        self.assertEqual(v.table()[0], "garden")
+
+    def test_filters(self):
+        v = self.view()
+        for typed, names in ((b"absy>40", ["garden", "library"]), (b"absy<20", ["past", "future"]), (b"no=5", ["library"]), (b"dash>40 twin", []),
+                             (b"twin", ["twin-b", "twin-a"]), (b"status:short", ["lamp", "twin-b", "twin-a"]), (b"status=ended", ["past"]), (b"bbbbbb", ["twin-b"])):
+            with self.subTest(typed):
+                v.feed(b"/" + typed + b"\r")
+                self.assertEqual(v.table(), names)
+                self.assertOnScreen(v, "%d of 8 proposals" % len(names))
+                v.feed(b"\x1b")
+                self.assertEqual(len(v.table()), 8)
+
+    def test_details_follow_the_order_of_the_table(self):
+        v = self.view()
+        v.feed(b"/status:short\r\r")
+        self.assertOnScreen(v, "▶ 1 of 3  example-lamp")
+        v.feed(b"\x1b[B")
+        self.assertOnScreen(v, "▶ 2 of 3  example-twin-b")
+
+
+class Votes(Case):
+    def test_every_vote_is_listed_newest_first(self):
+        v = self.view().feed(b"v")
+        self.assertEqual(len(v.votes()), 231)                   # 60 + 60 + 15 + 39 + 20 + 20 + 3 + 14
+        times = [x[0] for x in v.votes()]
+        self.assertEqual(times, sorted(times, reverse=True))
+
+    def test_filters(self):
+        v = self.view().feed(b"v")
+        for typed, count in ((b"no", 9), (b"abstain", 4), (b"evonode", 11), (b"mn no", 9), (b"proposal:lamp", 39), (b"proposal:bridge yes", 11), (b"vote=no proposal:library", 5),
+                             (b"nothing-like-this", 0)):
+            with self.subTest(typed):
+                v.feed(b"/" + typed + b"\r")
+                self.assertEqual(len(v.votes()), count)
+                v.feed(b"\x1b")
+
+    def test_space_shows_the_votes_of_one_proposal(self):
+        v = self.view().feed(b"\x1b[B\x1b[B ")                  # the second row: the first Down selects the first one
+        self.assertOnScreen(v, "LATEST VOTES on example-library")
+        v.feed(b"v")
+        self.assertEqual(len(v.votes()), 60)
+
+    def test_who_has_not_voted_and_who_did(self):
+        v = self.view("--highlight", self.ids["lamp"][:8])
+        v.feed(b"p")                                            # nodes 0-38, five to an address: 7 * 5 + 4
+        self.assertOnScreen(v, "weight 39 from 8 addresses")
+        v.feed(b"n")
+        # voted elsewhere: 39-59 (21), 100-104 (5) and the evonodes 200-210 (44)
+        self.assertOnScreen(v, "weight 70 on 9 addresses")
+
+
+class Blocks(Case):
+    def fill(self, v, name):
+        tip, depth = (v.snap["h"], 12) if name == "blocks" else (20000, 3)
+        return g.read_sheet(self.node, v.st, name, tip, depth, 1000, lambda: None)
+
+    def test_blocks(self):
+        v = self.view().feed(b"b")
+        self.fill(v, "blocks")
+        items = v.votes()
+        self.assertEqual([b[1] for b in items], list(range(20500, 20488, -1)))
+        self.assertEqual([b[5]["txs"] for b in items[:5]], [1, 4, 3, 2, 1])        # the coinbase and height % 4 payments
+        self.assertEqual({b[5]["gap"] for b in items}, {150})
+        self.assertEqual([b[2] for b in items[2:4]], ["AntPool", "ViaBTC"])         # 20498 % 4 = 2, 20497 % 4 = 1
+        v.feed(b"/txs>2\r")
+        self.assertEqual(len(v.votes()), 6)
+
+    def test_a_replaced_block_is_read_again(self):
+        v = self.view().feed(b"b")
+        self.fill(v, "blocks")
+        self.node.forks[20500] = "f" * 64
+        self.node.tip = 20501
+        v.poll()
+        self.fill(v, "blocks")
+        self.assertEqual([b[4] for b in v.votes()[:2]], [fakenode.block_hash(20501), "f" * 64])
+
+    def test_superblocks(self):
+        v = self.view().feed(b"B")
+        self.fill(v, "superblocks")
+        self.assertEqual([(b[1], b[5]["count"], b[5]["paid"], b[5]["used"], b[5]["unused"]) for b in v.votes()],
+                         [(20000, 1, 25.0, 25.0, 75.0), (19000, 1, 10.0, 10.0, 90.0), (18000, 0, 0.0, 0.0, 100.0)])
+
+    def test_titles_stand_over_their_columns(self):
+        v = self.view()
+        for key, name, row, ends, starts in ((b"b", "blocks", " 20499 ", {"gap": "2m30s", "txs": " 4 ", "size": " 0.9 "}, {"height": "20499", "pool": "untagged", "lock": "yes", "miner": "untagged, pays"}),
+                                             (b"B", "superblocks", " 20000 ", {"paid": "25.00", "budget": "100.00", "used": "25.0%", "unused": "75.00"},
+                                              {"height": "20000", "pool": "Example", "miner": "/Example Pool/"})):
+            v.feed(key)
+            self.fill(v, name)
+            lines = v.screen()
+            head = next(x for x in lines if "height" in x and "miner" in x)
+            line = next(x for x in lines[lines.index(head):] if row in x)
+            for title, text in ends.items():
+                self.assertEqual(head.index(title) + len(title), line.index(text) + len(text.rstrip()), (title, head, line))
+            for title, text in starts.items():
+                self.assertEqual(head.index(title), line.index(text), (title, head, line))
+            v.feed(key)
+
+    def test_payments_that_can_not_be_told_from_the_rewards(self):
+        self.node.paid[20000].append(("XexampleOdd", 1.00000001))
+        v = self.view().feed(b"B")
+        self.fill(v, "superblocks")
+        self.assertEqual((v.votes()[0][5]["count"], round(v.votes()[0][5]["paid"], 8)), (-1, 26.00000001))
+
+    def test_payouts_and_transactions(self):
+        v = self.view().feed(b"B")
+        self.fill(v, "superblocks")
+        v.feed(b"\x1b[H\x1b[B\r")                               # 19000, which paid the proposal that is over
+        b = v.votes()[1]
+        v.st.txs[b[4]] = g.read_txs(self.node, b[4])
+        text = "\n".join(v.screen())
+        self.assertRegex(text, r"10\.00000000 +XexamplePast +proposal example-past")
+        self.assertRegex(text, r"0\.75012345 +XexampleMasternode +masternode " + fakenode.digest("protx 7")[:12])
+        self.assertRegex(text, r"0\.45098765 +- +Platform credit pool")
+        self.assertRegex(text, r"XexampleMiner0 +miner")
+        self.assertIn("1 TRANSACTIONS  1 coinbase", text)
+
+
+class Screen(Case):
+    KEYS = (b"\x1b[B", b"\x1b[A", b"\x1b[6~", b"\x1b[5~", b"\x1b[F", b"\x1b[H", b"\x1b[C", b"\x1b[D", b"s", b"r", b"=", b"/", b"x", b"\x7f", b"\r", b"\x1b", b" ", b" ", b"\t", b"\t", b"\x1b[Z",
+            b"c", b"v", b"b", b"B", b"p", b"n", b"\x1b[<0;5;9M", b"\x1b[<64;5;9M", b"\x1b[<65;5;20M", b"a", b"f")
+
+    def test_no_view_breaks_at_any_size(self):
+        """Every key from every view; screen() checks the width and height of each frame."""
+        for size in SIZES:
+            for view in (b"", b"\r", b"c", b"v", b"b", b"B", b"p", b"n", b"\t", b"v\r", b"/exa\r"):
+                with self.subTest(size=size, view=view):
+                    v = View(self.node)
+                    v.size(*size)
+                    v.feed(view)
+                    for k in self.KEYS:
+                        v.feed(k)
+
+    def test_names_from_the_network(self):
+        h = self.node.propose("evil\x1b[31m\x1b]0;title\x07\x9b2J\r\n漢字🎉" + "ю" * 40, 1)
+        self.node.vote(h, "yes", range(100, 170))               # the first row
+        for size in SIZES:
+            for view in (b"", b"\r", b"v", b"/evil\r"):
+                with self.subTest(size=size, view=view):
+                    v = View(self.node)
+                    v.size(*size)
+                    v.feed(view)
+                    v.screen()
+                    left = re.sub(r"\x1b\[[0-9;]*m", "", "\n".join(v.raw()))        # the colours of the view itself
+                    self.assertEqual(re.findall(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", left), [])
+        self.assertNotIn("\x1b[31mevil", "\n".join(v.raw()))
+
+    def test_only_reading_commands(self):
+        v = self.view()
+        for name in ("blocks", "superblocks"):
+            g.read_sheet(self.node, v.st, name, 20500 if name == "blocks" else 20000, 3, 1000, lambda: None)
+        g.read_txs(self.node, fakenode.block_hash(20500))
+        self.assertLessEqual({command(c) for c in self.node.calls}, READ_ONLY)
+
+
+class Program(unittest.TestCase):
+    """The program itself with fake-dash-cli in place of dash-cli."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = d.name
+        self.log = os.path.join(d.name, "log")
+        self.env = dict(os.environ, FAKE_LOG=self.log, FAKE_MODE=os.path.join(d.name, "mode"), FAKE_NOW=str(time.time()), COLUMNS="157", LINES="54", TERM="xterm")
+        self.mode("ok")
+        self.command = [sys.executable, PROGRAM, "--cli", "%s %s" % (sys.executable, os.path.join(HERE, "fake-dash-cli")), "--zmq", "off"]
+
+    def mode(self, word):
+        with open(self.env["FAKE_MODE"], "w") as f:
+            f.write(word)
+
+    def run_once(self, *options):
+        return subprocess.run(self.command + list(options), env=self.env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=60)
+
+    def tearDown(self):
+        if os.path.exists(self.log):
+            with open(self.log) as f:
+                self.assertLessEqual({command(x.split()) for x in f}, READ_ONLY)
+
+    def test_one_frame(self):
+        r = self.run_once("--once", "--history", "off")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("threshold 40", r.stdout)
+        self.assertRegex(r.stdout, r"4 example-lamp .* short 1 ")
+        self.assertNotIn("\x1b", r.stdout)
+
+    def test_a_node_in_trouble(self):
+        for word in ("error", "nothing", "half"):
+            with self.subTest(word):
+                self.mode(word)
+                r = self.run_once("--once", "--history", "off")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertNotIn("Traceback", r.stdout + r.stderr)
+                self.assertTrue((r.stdout + r.stderr).strip())
+
+    def test_record(self):
+        path = os.path.join(self.dir, "votes.jsonl")
+        for new in (231, 0):
+            r = self.run_once("--record", "--history", path)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("%d new votes, 231 in all" % new, r.stdout)
+
+    def test_a_session_in_a_terminal(self):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvpe(self.command[0], self.command + ["--no-anim", "--history", "off", "--demo-alert"], self.env)
+        self.addCleanup(os.close, fd)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 54, 157, 0, 0))
+        out = bytearray()
+
+        def wait(text, seconds=30):
+            end = time.time() + seconds
+            while text.encode() not in out:
+                self.assertLess(time.time(), end, "no %r in: %s" % (text, bytes(out[-1500:]).decode("utf-8", "replace")))
+                if select.select([fd], [], [], 0.1)[0]:
+                    out.extend(os.read(fd, 65536))
+
+        def press(keys, text):
+            del out[:]
+            os.write(fd, keys)
+            wait(text)
+
+        wait("scanned")
+        self.assertEqual(out.count(b"\x07"), 1)                 # the test alert
+        press(b"a", "example-garden")
+        press(b"/twin\r", "2 of 8 proposals")
+        press(b"\x1b", "example-lamp")
+        press(b"v", "open the vote")
+        press(b"b", "20,500")
+        press(b"b", "example-lamp")
+        self.mode("slow")                                       # the keys work while the node is slow
+        press(b"\x1b[B\r", "other proposals")
+        press(b"\r", "example-lamp")
+        del out[:]
+        os.write(fd, b"q")
+        end = time.time() + 10
+        with contextlib.suppress(OSError):                      # the terminal closes with the program
+            while time.time() < end:
+                if select.select([fd], [], [], 0.1)[0]:
+                    out.extend(os.read(fd, 65536))
+        self.assertEqual(os.waitpid(pid, 0)[1], 0)
+        self.assertIn(b"\x1b[?1049l", out)                      # the screen the shell had is back
+        self.assertNotIn(b"Traceback", out)
+
+
+class Options(unittest.TestCase):
+    def test_wrong_ones_are_refused(self):
+        for bad in (["--interval", "0"], ["--blocks", "0"], ["--rows", "-1"], ["--new-days", "nan"], ["--zmq", "nonsense"], ["--record", "--history", "off"]):
+            with self.subTest(bad), mock.patch.object(sys, "argv", ["govwatch"] + bad), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as e:
+                    g.parse_args()
+                self.assertEqual(e.exception.code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
