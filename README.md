@@ -79,6 +79,8 @@ Each event plays a short full-screen animation over the view (on a terminal, in
 |---|---|
 | ![pac-man on a No vote](docs/demo-novote.gif) | ![superblock](docs/screenshot-superblock.png) |
 
+The No vote is staged. The superblock and its miner are real, and its show is replayed (`--demo-fx superblock`).
+
 ```sh
 python3 govwatch.py --demo-anim                        # a small, a big and the biggest show at start
 python3 govwatch.py --demo-fx all --demo-novote DCG --demo-cross pshenmic --demo-miner /P2Pool-DASH/c2pool/
