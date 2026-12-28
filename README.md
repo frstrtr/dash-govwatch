@@ -125,11 +125,18 @@ like the table; `↑` / `↓` go to the next proposal without leaving the view:
 
 - how many evonode or masternode votes are missing to the threshold
 - URL, amount, payment window and which payment comes next, submission time, payment address, hash
+- its payments so far: how many were paid and missed and the sums, how many are still to come, and
+  every superblock of a multi-month proposal with its date and `paid`, `missed` or `next` (see below)
 - votes by node type and the share of enabled nodes that voted
 - yes and no votes cast in the last hour up to the last 30 days, the pace per day, the best day,
   and where that pace leads by the next trigger cutoff (a straight line, not a forecast)
 - the absY history since the proposal was submitted, with the threshold line
 - its latest votes
+
+A payment counts as `paid` when the coinbase of that superblock has an output with the address and
+the amount of the proposal, and as `missed` when it has none. `unclear` means that several listed
+proposals ask for the same amount to the same address and there are fewer such outputs. A missed
+payment is not made up later: each superblock decides for itself. Dates with `~` are estimates.
 
 The history and the periods are rebuilt from the times of the current votes: when a node votes
 again, the node keeps only its newest vote, so the earlier one disappears from the past as well.
