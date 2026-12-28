@@ -104,8 +104,9 @@ The lines at the bottom of the screen always show the keys that work right now; 
 | `Space` | switch the latest votes under the table between all proposals and the selected one; its votes then follow `↑` / `↓` |
 | `Esc` | back to the list, then to the `--highlight` proposal and the top of the table |
 | `Tab` (`Shift-Tab` back) | move the keys to the changes seen this session, then to the latest votes, then back to the table; in the changes `↑` / `↓`, `PgUp` / `PgDn` and `Home` / `End` scroll and `Enter` or `Space` opens the list on the whole screen; in the latest votes they move a cursor and `Enter` opens the vote under it in full (see [Vote details](#vote-details)); `Esc` goes back |
-| `c` / `v` | open the changes seen this session / the latest votes on the whole screen; the same key again returns (`Tab` there switches between the two) |
-| `←` / `→` (`h` / `l`) | in the latest votes on the whole screen: choose a column (time, vote, type, voter, proposal) |
+| `c` / `v` | open the changes seen this session / the latest votes on the whole screen; the same key again returns (`Tab` there goes through the four lists) |
+| `b` / `B` | the recent blocks / the superblocks on the whole screen (see [Blocks and superblocks](#blocks-and-superblocks)) |
+| `←` / `→` (`h` / `l`) | in the latest votes and the blocks on the whole screen: choose a column |
 | `s` / `r` | there: sort by the chosen column (again: reverse) / reverse the order; without a chosen column `s` takes the next one; a click on a column title sorts as well |
 | `=` | there: only the votes with the value under the cursor in the chosen column; the same again takes it back |
 | `/` | in the latest votes: filter them (see [Sort and filter](#sort-and-filter)) |
@@ -214,12 +215,26 @@ voter, on this proposal or of this day. It adds up over the columns, and `=` aga
 - `yes`, `no`, `abstain`, `return`: the vote (`no` never matches a part of a name)
 - `evonode` (`evo`, `x4`), `masternode` (`mn`, `x1`): the node type
 - anything else: a part of the date (`12-24`), the voter or the proposal (its name or hash)
-- `voter:0bbf` looks into one column only, `vote=no` for its whole value; with a chosen column `/`
+- `voter:0bbf` looks into one column only, `vote=no` for its whole value, `time>12-20` and `<` compare; with a chosen column `/`
   starts with its name
 
 For example `no evo orchard` leaves the No votes of evonodes on proposals with "orchard" in the name.
 `Enter` keeps the filter, `Esc` clears it. Sort and filter stay when you leave the list and come back;
 the list under the table always shows every vote, newest first.
+
+### Blocks and superblocks
+
+`b` lists the recent blocks: height, time, gap to the block before, pool, transactions, size, fees,
+ChainLock and the text in the coinbase. `B` lists the last 36 superblocks: how many payments, the
+DASH paid, the budget, the share used and what was left, and the pool that mined them. The line under
+the title sums up what is listed: the share of each pool, the usual gap, or the money paid.
+
+Both sort and filter like the votes. The columns take numbers too: `gap>10` (minutes), `txs>50`,
+`size>20` (kB), `pool:viabtc`, `used<90`, `time>2026`. `Enter` opens a block with its hash, difficulty
+and coinbase outputs; at a superblock they carry the names of the proposals that are still listed.
+
+The blocks are read when a list is opened the first time, newest first (`--blocks N`, default 576,
+about a day). After that only new ones are asked for.
 
 ### Vote details
 
