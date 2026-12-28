@@ -97,9 +97,10 @@ the big digits.
 | `↑` / `↓` (or `k` / `j`) | select another proposal; the table scrolls with the selection, so proposals below the screen come into view |
 | `PgUp` / `PgDn` | move a page at a time |
 | `Home` / `End` | jump to the first / last proposal |
-| `Enter` or `Space` | open the selected proposal; the same key again returns to the list |
+| `Enter` | open the selected proposal; `Enter` again returns to the list |
+| `Space` | switch the latest votes under the table between all proposals and the selected one; its votes then follow `↑` / `↓` |
 | `Esc` | back to the list, then to the `--highlight` proposal and the top of the table |
-| `Tab` (`Shift-Tab` back) | move the keys to the changes seen this session, then to the latest votes, then back to the table; in the changes `↑` / `↓`, `PgUp` / `PgDn` and `Home` / `End` scroll and `Enter` or `Space` opens the list on the whole screen; in the latest votes they move a cursor and `Enter` or `Space` opens the vote under it in full (see [Vote details](#vote-details)); `Esc` goes back |
+| `Tab` (`Shift-Tab` back) | move the keys to the changes seen this session, then to the latest votes, then back to the table; in the changes `↑` / `↓`, `PgUp` / `PgDn` and `Home` / `End` scroll and `Enter` or `Space` opens the list on the whole screen; in the latest votes they move a cursor and `Enter` opens the vote under it in full (see [Vote details](#vote-details)); `Esc` goes back |
 | `c` / `v` | open the changes seen this session / the latest votes on the whole screen; the same key again returns (`Tab` there switches between the two) |
 | `←` / `→` (`h` / `l`) | in the latest votes on the whole screen: choose a column (time, vote, type, voter, proposal) |
 | `s` / `r` | there: sort by the chosen column (again: reverse) / reverse the order; without a chosen column `s` takes the next one; a click on a column title sorts as well |
@@ -118,7 +119,7 @@ row is selected, and both get the biggest show when they pass the threshold.
 
 ### Proposal details
 
-`Enter` or `Space` shows everything the node knows about the selected proposal, updated live
+`Enter` shows everything the node knows about the selected proposal, updated live
 like the table; `↑` / `↓` go to the next proposal without leaving the view:
 
 ![Details of a proposal](docs/screenshot-details.png)
@@ -161,7 +162,8 @@ node; the votes of a node that left the list are dropped.
 `LATEST VOTES` lists every current vote, newest first, and between them a `RETURN` line for each
 node back from a PoSe ban (at the time govwatch saw it, with its weight and how many proposals it
 has votes on). Every line names the voter, the start of its collateral outpoint. Both lists scroll (`Tab`, the wheel) and open on the whole screen (`c`, `v`, or a
-click on the title), where the votes also show the date. A scrolled list holds its place while new lines come in; `Home` goes back to the newest.
+click on the title), where the votes can be sorted and filtered. `Space` limits the votes under the table to the
+selected proposal; `v` then opens the whole screen with a filter for it. A scrolled list holds its place while new lines come in; `Home` goes back to the newest.
 
 ### Sort and filter
 
@@ -186,7 +188,7 @@ the list under the table always shows every vote, newest first.
 ### Vote details
 
 In the latest votes (under the table after `Tab`, or on the whole screen after `v`) a cursor marks
-one line; `Enter` or `Space` opens it in full, `↑` / `↓` go to the next vote without leaving, and
+one line; `Enter` opens it in full, `↑` / `↓` go to the next vote without leaving, and
 `Enter`, `Esc` or a click go back to the list:
 
 - the vote: when it was signed and when govwatch first saw it, outcome, weight and vote hash

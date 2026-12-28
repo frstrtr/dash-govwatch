@@ -18,14 +18,16 @@ Times are UTC; --utc-offset H adds a local clock next to it.
 Keys
   Up / Down (k / j)   select another proposal; the table scrolls with the selection
   PgUp / PgDn         a page at a time;  Home / End: the first / last proposal
-  Enter or Space      everything about the selected proposal: payments, votes by node type,
+  Enter               everything about the selected proposal: payments, votes by node type,
                       results per period, the absY history and its latest votes;
-                      Up / Down go to the next one, Enter or Space again returns to the list
+                      Up / Down go to the next one, Enter again returns to the list
+  Space               the latest votes under the table: only those on the selected proposal (they
+                      follow Up / Down), Space again: all of them
   Esc                 back to the list, then to the --highlight proposal and the top of the table
   Tab                 move the keys to the changes list, the latest votes, and back to the table;
                       in the changes Up / Down, PgUp / PgDn, Home / End scroll, Enter or Space
                       opens the list on the whole screen; in the latest votes they move the
-                      cursor and Enter or Space opens that vote in full (Up / Down: the next
+                      cursor and Enter opens that vote in full (Up / Down: the next
                       vote, Enter again: back); Esc goes back
   c / v               open the changes seen this session / the latest votes on the whole screen
   Left / Right        votes on the whole screen: choose a column (h / l too)
@@ -486,7 +488,7 @@ class State:
         self.top = 0          # first row of that window
         self.page = 10        # rows in it at the last render
         self.keys = False     # the arrow keys work here (shown as a hint)
-        self.detail = False   # Enter or Space opened the selected proposal in place of the table
+        self.detail = False   # Enter opened the selected proposal in place of the table
         self.lines = {}       # screen row -> proposal hash in the table drawn last, for the mouse
         self.clicked = (None, 0.0)   # (hash, time) of the last click on a row
         self.view = False     # the last frame showed the details
@@ -503,6 +505,8 @@ class State:
         self.vitem = None     # that line, kept for when the vote is replaced
         self.vdetail = False  # Enter opened the selected vote in full
         self.vsort = ("time", False)  # on the whole screen: the column the votes are sorted by, and is its order reversed
+        self.vone = False     # the list under the table shows only the votes on the selected proposal
+        self.vauto = None     # the filter that the whole screen got from that
         self.vcol = None      # the column chosen with Left / Right
         self.vfilter = ""     # and the words a vote must match
         self.typing = False   # the keys go into the filter
@@ -1401,7 +1405,7 @@ KEY_SEQ = {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down", b"[5~": "pgup
            b"[F": "end", b"OF": "end", b"[4~": "end", b"[8~": "end", b"[Z": "backtab",
            b"[D": "left", b"OD": "left", b"[C": "right", b"OC": "right"}
 KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"F": "fire",
-           b"\r": "open", b"\n": "open", b" ": "open", b"q": "quit", b"Q": "quit", b"\t": "tab",
+           b"\r": "open", b"\n": "open", b" ": "space", b"q": "quit", b"Q": "quit", b"\t": "tab",
            b"c": "changes", b"C": "changes", b"v": "votes", b"V": "votes",
            b"s": "sort", b"S": "sort", b"r": "reverse", b"R": "reverse", b"/": "filter",
            b"h": "left", b"l": "right", b"=": "only"}
@@ -1574,6 +1578,11 @@ def vote_match(st, v, words):
 
 def votes_shown(st):
     """The latest votes: newest first under the table, on the whole screen also filtered and sorted as chosen there."""
+    if st.expand != "votes" and st.vone and st.highlight:         # only those on the selected proposal
+        cache = st.vcache
+        if cache is None or cache[0] is not st.recent or cache[1] != st.highlight:
+            cache = st.vcache = (st.recent, st.highlight, [v for v in st.recent if v[1].startswith(st.highlight)])
+        return cache[2]
     if st.expand != "votes" or (st.vsort == ("time", False) and not st.vfilter.strip()):
         return st.recent
     recent, made_from = st.recent, (st.vsort, st.vfilter, len(st.names), st.utc_offset)
@@ -1654,7 +1663,12 @@ def vote_detail_key(st, k, now):
 
 def handle_key(st, rows, k, now):
     """One key or mouse event. True when the screen has to change."""
-    was = st.expand
+    was, chosen = st.expand, st.highlight
+    if k == "space":
+        if st.expand or st.detail or st.vdetail or st.focus == "changes":
+            k = "open"
+        else:
+            return switch_votes(st, rows)
     hit = view_key(st, k) if was == "votes" and not st.vdetail else None
     if hit is None and k == "filter" and vote_keys(st) and not st.vdetail:      # from the list under the table
         st.expand, st.typing, hit = "votes", True, True
@@ -1663,11 +1677,37 @@ def handle_key(st, rows, k, now):
     if st.expand != was and "votes" in (was, st.expand):
         st.typing = st.typing and st.expand == "votes"
         st.vcol = None
-        if st.vsort != ("time", False) or st.vfilter.strip() or st.vsel is None:       # the two lists differ
-            st.scroll["votes"], st.anchor["votes"], st.vsel = 0, None, None
-            if vote_keys(st):
-                move_vote(st, None)
+        differ = st.vone or st.vsort != ("time", False) or st.vfilter.strip() or st.vsel is None       # the two lists
+        if st.expand == "votes" and st.vone and not st.vfilter.strip():       # open what the list under the table shows
+            name = st.names.get(next((r["hash"] for r in rows if r["hash"].startswith(st.highlight or "-")), ""), "")
+            if name:
+                st.vauto = "proposal=" + (name if " " not in name else st.highlight)
+                st.vfilter = st.vauto + (" " if st.typing else "")
+        elif was == "votes" and st.vfilter.strip() == st.vauto:
+            st.vfilter = ""
+        if differ:
+            top_votes(st)
+    elif st.vone and st.highlight != chosen and not st.expand:                # another proposal: its votes from the top
+        top_votes(st)
     return hit
+
+
+def top_votes(st):
+    """Another list of votes: start from its top, with the cursor on the first line when the list has the keys."""
+    st.scroll["votes"], st.anchor["votes"], st.vsel = 0, None, None
+    if vote_keys(st):
+        move_vote(st, None)
+
+
+def switch_votes(st, rows):
+    """The list under the table: every vote, or only those on the selected proposal."""
+    if not rows:
+        return False
+    if not st.vone and not any(st.highlight and r["hash"].startswith(st.highlight) for r in rows):
+        st.highlight, st.nav = rows[min(st.top, len(rows) - 1)]["hash"], True        # nothing selected: the first row
+    st.vone = not st.vone
+    top_votes(st)
+    return True
 
 
 def other_words(st):
@@ -2351,7 +2391,7 @@ def list_items(st, name):
 
 
 def list_line(st, snap, args, paint, name, item, full, W):
-    """One item of a list; `full` (the list on the whole screen) adds the date."""
+    """One item of a list; `full` is the list on the whole screen."""
     now, off = snap["now"], args.utc_offset
     hl_name = (EPIC["name"],) if paint.on and st.fx_256 else ("magenta", "b")
     stamp = lambda t: time.strftime("%m-%d %H:%M" + (":%S" if name == "changes" else ""), time.gmtime(t + off * 3600))
@@ -2363,13 +2403,15 @@ def list_line(st, snap, args, paint, name, item, full, W):
             txt = paint(txt, *item[3])
         return "  %s  %s" % (stamp(ts) if full else hm(ts, off), txt)
     t, hh, outc, w, vk, voter = item[:6]
+    day = lambda x: int((x + off * 3600) // 86400)      # under the table: a vote of another day shows its date
+    when = stamp(t) if full or (t < now and day(t) != day(now)) else hm(t, off) if t > now else "today " + hm(t, off)
     txid, _, idx = voter.partition("-")
     chars = 12 if full or W >= 100 else 8       # of the voter's transaction id: a narrow screen keeps room for the proposal
     kind = "%-10s  %s" % ("evonode" if w >= 4 else "masternode", (clean(txid)[:chars] + "…-" + clean(idx)).ljust(chars + 4))
     if outc == "RETURN":        # a node back from a PoSe ban, at the time this script saw it
         age = now - t
         what = "back from a PoSe ban%s" % (", votes on %d proposal%s" % (item[6], "s" if item[6] > 1 else "") if item[6] else "")
-        vl = "%s %-*s  %-7s %-2s %s  %s" % ("●" if age < FRESH_S else "↺", 18 if full else 12, stamp(t) if full else hm(t, off),
+        vl = "%s %-*s  %-7s %-2s %s  %s" % ("●" if age < FRESH_S else "↺", 18 if full else 12, when,
                                               outc, "x%d" % w, kind, what)
         return " " + paint(vl, *(("b", "green") if age < RECENT_S else ("green",)))
     oc = paint("%-7s" % outc, *(("green",) if outc == "yes" else (("red",) if outc == "no" else ("dim",))))
@@ -2377,7 +2419,7 @@ def list_line(st, snap, args, paint, name, item, full, W):
     nm = paint(nm, *hl_name) if (st.highlight and hh.startswith(st.highlight)) else nm
     # A voter may sign a time ahead of ours (Dash Core accepts up to 1 h); mark it instead of showing it as plain.
     ahead = int(t - now) // 60
-    tt = "%-*s" % (18 if full else 12, (stamp(t) if full else hm(t, off)) + (" (+%dm)" % ahead if ahead >= 1 else ""))
+    tt = "%-*s" % (18 if full else 12, when + (" (+%dm)" % ahead if ahead >= 1 else ""))
     tt = paint(tt, "yellow") if ahead >= 1 else tt
     age = now - st.seen.get(vk, 0.0)
     vl = "%s %s  %s %-2s %s  %s" % ("●" if age < FRESH_S else " ", tt, oc, "x%d" % w, kind, nm)
@@ -2413,6 +2455,8 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
         where = ("%d–%d of %d" % (first + 1, first + len(shown), len(items)) if shown else "none") + (" · " + where if where else "")
         hints = ["↑/↓, PgUp/PgDn, Home/End or the wheel: scroll · Tab: %s · Enter, Esc or a click: back"
                  % LIST_TEXT[LISTS[1 - LISTS.index(name)]][1].lower(), "↑/↓ PgUp/PgDn: scroll · Enter: back", "Enter: back"]
+    one = not full and name == "votes" and st.vone and st.highlight
+    other = "Space: all proposals" if one else "Space: only the selected proposal"
     if full and name == "votes":
         esc = "Esc: all votes" if st.vfilter else "Esc: back"
         only = "=: only this %s · " % ("day" if st.vcol == "time" else st.vcol) if st.vcol else ""
@@ -2420,19 +2464,24 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
                  "Enter: the vote · ←/→: column · s: sort · %s/: filter · " % only + esc, "←/→: column · s: sort · %s/: filter · " % only + esc,
                  "←/→: column · s: sort · %s/: filter" % only, "←/→: column · s · = · /", "←/→: column"]
     elif on and name == "votes":
-        hints = ["↑/↓, PgUp/PgDn or the wheel: select · Enter or a double click: the vote in full · v: whole screen · Esc: table",
-                 "↑/↓: select · Enter: the vote · Esc: table", "Esc: table"]
+        hints = ["↑/↓, PgUp/PgDn or the wheel: select · Enter or a double click: the vote in full · %s · v: whole screen · Esc: table" % other,
+                 "↑/↓: select · Enter: the vote · %s · Esc: table" % other, "↑/↓: select · Enter: the vote · Esc: table", "Esc: table"]
     elif on and not full:
         hints = ["↑/↓, PgUp/PgDn or the wheel: scroll · Enter: whole screen · Tab: next · Esc: table",
                  "↑/↓: scroll · Enter: open · Esc: table", "Esc: table"]
+    elif name == "votes" and not full:
+        hints = ["%s · v or a click here: whole screen · Tab: scroll" % other, "%s · v: open" % other, "Space: %s" % ("all" if one else "selected"), "v: open"]
     elif not full:
         hints = ["%s or a click here: whole screen, Tab: scroll" % name[0], "%s: open" % name[0]]
     hints = (hints if keys else []) + [""]
-    title = lambda long, hint: (paint(("▶ " if on and not full else "") + LIST_TEXT[name][0 if long else 1], *(("b", "cyan") if on else ("b",)))
+    head = ["LATEST VOTES on " + st.names.get(next((r["hash"] for r in snap["rows"] if r["hash"].startswith(st.highlight)), ""), "?")] * 2 if one else LIST_TEXT[name]
+    title = lambda long, hint: (paint(("▶ " if on and not full else "") + head[0 if long else 1], *(("b", "cyan") if on else ("b",)))
                                 + paint(" (%s)" % about[0 if long else 1], "dim" if on else "b") + ("  " + paint(where, "cyan") if where else "")
                                 + ("  " + paint(hint, "dim") if hint else ""))
     # a list that has the keys shows their hint first, the others their long title (the stream shows it)
     pairs = [(long, h) for h in hints for long in (True, False)] if on else [(long, h) for long in (True, False) for h in hints]
+    if name == "votes" and not on and keys:              # how to switch the list matters more than the long title
+        pairs = [(long, h) for part in (hints[:2], hints[2:]) for long in (True, False) for h in part]
     out = [fitting(W, *[title(long, h) for long, h in pairs])]
     if heads:
         if st.typing or st.vfilter:
@@ -2459,7 +2508,7 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
                 line = vote_line(paint, "▶" + plain(line)[1:], it[2], "b", "cyan")
         out.append(line)
     if not shown:
-        out.append(paint("  " + ("nothing seen yet" if name == "changes" else "no vote matches the filter" if st.recent else "votes not scanned yet"), "dim"))
+        out.append(paint("  " + ("nothing seen yet" if name == "changes" else "no votes on it" if one and st.recent else "no vote matches the filter" if st.recent else "votes not scanned yet"), "dim"))
     return out
 
 
