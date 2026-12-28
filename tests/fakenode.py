@@ -11,6 +11,7 @@ CYCLE, WINDOW, TIP, SPACING = 1000, 100, 20500, 150      # the last superblock i
 BUDGET = 100.0
 SUBSIDY, MASTERNODE, CREDIT_POOL = 1.70123456, 0.75012345, 0.45098765     # rewards are hardly ever whole hundredths, proposals ask for those
 MINERS = ("/Example Pool/", "/ViaBTC/made-up/", "Mined by AntPool example", "")
+OWN = {20497: "/P2Pool-DASH/c2pool/"}       # blocks with a text of their own
 
 
 class NodeError(RuntimeError):
@@ -77,7 +78,7 @@ class Node:
 
     def transactions(self, height):
         """The coinbase, then height % 4 payments with a fee of 0.0001 DASH each."""
-        text = MINERS[height % 4]
+        text = OWN.get(height, MINERS[height % 4])
         fees = height % 4 * 0.0001
         outs = [("XexampleMiner%d" % (height % 4), round(SUBSIDY + fees - MASTERNODE - CREDIT_POOL, 8)), ("XexampleMasternode", MASTERNODE), ("", CREDIT_POOL)] + self.paid.get(height, [])
         put = lambda a, v: {"value": v, "scriptPubKey": {"address": a} if a else {"type": "nulldata"}}

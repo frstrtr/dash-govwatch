@@ -358,6 +358,27 @@ class Paint:
 KNOWN_TAGS = (("七彩神仙鱼", "F2Pool"), ("\U0001F41F", "F2Pool"))   # F2Pool signs in Chinese ("discus fish") and with a fish
 
 
+SLASHED = re.compile(r"/[A-Za-z][\w.+-]{3,}/")         # /Pool/
+SHORT_TAGS = ("OSMA",)       # too short to tell from random bytes by the rules below
+
+
+def ascii_tag(w):
+    """The tag in a run of ASCII text, without the random bytes that happen to be letters beside it; "" when it has none."""
+    m = SLASHED.search(w)
+    if m:
+        w = w[m.start():]
+        end = w.rfind("/") + 1
+        return w[:end] + (re.match(r"(-\w+)?", w[end:]).group())        # /Mining-Dutch/-PPS
+    w = w[max(0, w.find("Mined by ")):]
+    core = w.replace(" ", "")
+    letters = sum(c.isalpha() for c in core)
+    if "/" in w or " " in w:                                     # tag-like: Mined by X
+        ok = len(core) >= 4 and letters >= 3 and letters * 3 >= len(core)
+    else:                                                         # a bare word such as cyberpool.io
+        ok = len(core) >= 8 and re.fullmatch(r"[A-Za-z0-9._-]+", core) and letters * 2 >= len(core)
+    return w if ok else ""
+
+
 def coinbase_tag(script_hex):
     """Readable text in a coinbase script, UTF-8 aware: pool tags such as /ViaBTC/ or 七彩神仙鱼 (F2Pool)."""
     try:
@@ -376,14 +397,8 @@ def coinbase_tag(script_hex):
         core = w.replace(" ", "")
         if not core:
             continue
-        letters = sum(c.isalpha() for c in core)
         if all(ord(c) < 128 for c in core):
-            if "/" in w or " " in w:                                     # tag-like: /Pool/, Mined by X
-                ok = len(core) >= 4 and letters >= 3 and letters * 3 >= len(core)
-            else:                                                         # a bare word such as cyberpool.io
-                ok = len(core) >= 8 and re.fullmatch(r"[A-Za-z0-9._-]+", core) and letters * 2 >= len(core)
-            if ok:
-                words.append(w)
+            words.append(ascii_tag(w))
         elif len(core) == 1 and ord(core) >= 0x1F000:
             emoji = core                                                  # a lone emoji signature
         else:                                                             # a word in another script, e.g. 七彩神仙鱼
@@ -392,7 +407,15 @@ def coinbase_tag(script_hex):
             if (len(wide) >= 3 and len(scripts) == 1
                     and all(c.isalpha() or c in "/-_.:" or ord(c) >= 0x1F000 for c in core)):
                 words.append(w)
+            else:                                                         # random bytes beside a tag can make up a letter: look between them
+                words += [m.group() + re.match(r"(-\w+)?", w[m.end():]).group() for m in [SLASHED.search(w)] if m] or \
+                         [m.group() for m in [re.search(r"Mined by \w+", w)] if m]
+    words = [w for w in words if w]
+    if any(SLASHED.search(w) for w in words):
+        words = [w for w in words if len(w) > 5]                          # "/IRf" beside a real tag is chance
     tag = " ".join(words)
+    tag = next((x for x in SHORT_TAGS if tag.startswith(x) or not tag and x in text), tag)
+    tag = tag or next((sig for sig, _ in KNOWN_TAGS if len(sig) > 1 and sig in text), "")
     for sig, name in KNOWN_TAGS:
         if sig in tag or sig == emoji:
             tag = (name + " " + tag).strip() if name not in tag else tag
@@ -432,7 +455,8 @@ def block_miner(rpc, st, height):
     return tag
 
 
-POOLS = (("c2pool", "c2pool"), ("p2pool", "P2Pool"), ("viabtc", "ViaBTC"), ("antpool", "AntPool"), ("f2pool", "F2Pool"))
+POOLS = (("c2pool", "c2pool"), ("p2pool", "P2Pool"), ("viabtc", "ViaBTC"), ("antpool", "AntPool"), ("f2pool", "F2Pool"),
+         ("mining-dutch", "Mining-Dutch"), ("cyberpool", "CyberPool"), ("osma", "OSMA"))
 
 
 def pool_of(tag):
@@ -441,7 +465,10 @@ def pool_of(tag):
     known = next((name for part, name in POOLS if part in low), None)
     if known:
         return known
-    if low.startswith("untagged") or not tag.strip():
+    if low.startswith("untagged, pays "):                # no text at all: the address tells these miners apart
+        a = tag[15:]
+        return a[:6] + "…" + a[-4:] if len(a) > 12 else a
+    if not tag.strip():
         return "untagged"
     m = re.search(r"/([^/]+)/", tag)
     return (m.group(1) if m else tag).strip() or "untagged"
@@ -2733,9 +2760,29 @@ def footer(st, snap, args, paint, W):
                               "" if getattr(args, "frames", False) else "" if st.keys else " · Ctrl-C quits"), "dim"), W - 1)
 
 
+OURS = re.compile(r"\S*c2pool\S*(?: \d+%)?", re.I)
+
+
+def purple(line, code):
+    """The line with every word about c2pool in one colour; a cell with a background (the selected row) keeps its own."""
+    cells = cells_of(line)
+    text, at = "", []                                    # a wide character has a second, empty cell
+    for i, (ch, _) in enumerate(cells):
+        text += ch
+        at += [i] * len(ch)
+    for m in OURS.finditer(text):
+        for i in at[m.start():m.end()]:
+            own = cells[i][1] or ""
+            if "48;5" not in own and "7" not in own.split(";"):
+                cells[i] = (cells[i][0], code)
+    return line_of(cells)
+
+
 def finish(st, snap, args, paint, out, W, H):
     """Fit the lines to the screen, add the footer and play the running animation over them."""
     out = [clip_ansi(l, W - 1) for l in out[:max(1, H - 1)]]
+    if paint.on:
+        out = [purple(l, EPIC["name"] if st.fx_256 else "35;1") if "c2pool" in l.lower() else l for l in out]
     out.append(footer(st, snap, args, paint, W))
     if st.anim is not None and st.fx_kinds:
         if st.fx_plan is None:
@@ -3125,11 +3172,12 @@ def list_line(st, snap, args, paint, name, item, full, W):
 
 
 def block_line(st, b, name, off, paint, ours):
-    """One line of the blocks or superblocks."""
+    """One line of the blocks or superblocks; one mined by c2pool is purple as a whole."""
+    if b[2] == "c2pool" and ours:
+        return paint(plain(block_line(st, b, name, off, paint, None)), *ours)
     d = b[5]
     t = time.gmtime(b[0] + off * 3600)
     pool = b[2][:14].ljust(14)
-    pool = paint(pool, *ours) if b[2] == "c2pool" else pool
     if name == "blocks":
         gap = "%s%dm%02ds" % ("-" if d["gap"] < 0 else "", abs(d["gap"]) // 60, abs(d["gap"]) % 60)
         gap = gap.rjust(7)

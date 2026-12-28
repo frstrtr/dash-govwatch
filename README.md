@@ -252,7 +252,9 @@ pages of the voters go through the rows in the order shown. `Esc` clears the fil
 `b` lists the recent blocks: height, time, gap to the block before, pool, transactions, size, fees,
 ChainLock and the text in the coinbase. `B` lists the last 36 superblocks: how many payments, the
 DASH paid, the budget, the share used and what was left, and the pool that mined them. The line under
-the title sums up what is listed: the share of each pool, the usual gap, or the money paid.
+the title sums up what is listed: the share of each pool, the usual gap, or the money paid. Blocks
+mined by c2pool are purple, and so is its name in every view. A miner that leaves no text in the
+coinbase goes by the start and end of its payout address.
 
 ![The last superblocks](docs/screenshot-superblocks.png)
 

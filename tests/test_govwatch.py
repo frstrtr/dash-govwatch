@@ -319,7 +319,7 @@ class Blocks(Case):
         self.assertEqual([b[1] for b in items], list(range(20500, 20488, -1)))
         self.assertEqual([b[5]["txs"] for b in items[:5]], [1, 4, 3, 2, 1])        # the coinbase and height % 4 payments
         self.assertEqual({b[5]["gap"] for b in items}, {150})
-        self.assertEqual([b[2] for b in items[2:4]], ["AntPool", "ViaBTC"])         # 20498 % 4 = 2, 20497 % 4 = 1
+        self.assertEqual([b[2] for b in items[2:4]], ["AntPool", "c2pool"])         # 20498 % 4 = 2; 20497 has its own text
         v.feed(b"/txs>2\r")
         self.assertEqual(len(v.votes()), 6)
 
@@ -340,7 +340,7 @@ class Blocks(Case):
 
     def test_titles_stand_over_their_columns(self):
         v = self.view()
-        for key, name, row, ends, starts in ((b"b", "blocks", " 20499 ", {"gap": "2m30s", "txs": " 4 ", "size": " 0.9 "}, {"height": "20499", "pool": "untagged", "lock": "yes", "miner": "untagged, pays"}),
+        for key, name, row, ends, starts in ((b"b", "blocks", " 20499 ", {"gap": "2m30s", "txs": " 4 ", "size": " 0.9 "}, {"height": "20499", "pool": "Xexamp", "lock": "yes", "miner": "untagged, pays"}),
                                              (b"B", "superblocks", " 20000 ", {"paid": "25.00", "budget": "100.00", "used": "25.0%", "unused": "75.00"},
                                               {"height": "20000", "pool": "Example", "miner": "/Example Pool/"})):
             v.feed(key)
@@ -372,6 +372,31 @@ class Blocks(Case):
         self.assertRegex(text, r"0\.45098765 +- +Platform credit pool")
         self.assertRegex(text, r"XexampleMiner0 +miner")
         self.assertIn("1 TRANSACTIONS  1 coinbase", text)
+
+
+class MinerNames(unittest.TestCase):
+    def test_tags_among_random_bytes(self):
+        height, clock = b"\x03\x01\x02\x03", b"\x04\xdf\xa1Qf"      # the bytes of the time can make up a letter
+        for script, tag, pool in (
+                (height + b"\x12/ViaBTC/Mined by some-one/\x2c\xfa\xbemm" + bytes(44), "/ViaBTC/Mined by some-one/", "ViaBTC"),
+                (height + clock + b"/poolin.com/\x84\x82", "/poolin.com/", "poolin.com"),
+                (height + clock + b"/poolin.com/8<f\xe8\xb4\xb6\xc6", "/poolin.com/", "poolin.com"),
+                (height + b"\xaf\x01/Binance/1\\\xc5\x9b\x8f", "/Binance/", "Binance"),
+                (height + b"/IRf\x00\x00\x01/Mining-Dutch/-32", "/Mining-Dutch/-32", "Mining-Dutch"),
+                (height + b"\x04\x01\x02\x03fMined by AntPool \x00\x01", "Mined by AntPool", "AntPool"),
+                (height + clock + "七彩神仙鱼".encode() + b"\x00", "F2Pool 七彩神仙鱼", "F2Pool"),
+                (height + b"\x04\x01\x02\x03f\x08\x9d\xf4OSMA3d.TbI\x01", "OSMA", "OSMA"),
+                (height + b"\x01cyberpool.io\x02", "cyberpool.io", "CyberPool"),
+                (height + b"/P2Pool-DASH/c2pool/\x00", "/P2Pool-DASH/c2pool/", "c2pool"),
+                (height + b"/P2Pool-DASH/\x00", "/P2Pool-DASH/", "P2Pool"),
+                (height + b"/zpool.ca/\xc3\xa9Q<", "/zpool.ca/", "zpool.ca")):
+            with self.subTest(tag):
+                got = g.coinbase_tag(script.hex())
+                self.assertEqual((got, g.pool_of(got)), (tag, pool))
+
+    def test_no_text_at_all(self):
+        self.assertEqual(g.coinbase_tag((b"\x03\x01\x02\x03\x04\xe6\xf7Pf\x08\x0f\xf5\xf1\xcf\xd7+3\x02").hex()), "")
+        self.assertEqual(g.pool_of("untagged, pays XexampleMinerAddress000001"), "Xexamp…0001")
 
 
 class Screen(Case):
@@ -419,6 +444,30 @@ class Screen(Case):
         v.feed(b"/h")                                           # typed, it belongs to the filter
         self.assertEqual((v.st.vfilter, v.st.bare), ("h", True))
         self.assertTrue(v.screen()[-1].startswith("Enter keeps the filter   Esc clears it"))
+
+    def test_c2pool_is_purple_everywhere(self):
+        mine = self.node.propose("c2pool-example", 1)
+        self.node.vote(mine, "yes", range(150, 170), ago=600)
+        for fx in (True, False):                                # 256 colours, or the basic ones of a video feed
+            own = g.EPIC["name"] if fx else "35;1"
+            for view, words in ((b"", {"c2pool-example"}), (b"v", {"c2pool-example"}), (b"/c2pool\r\r", {"c2pool-example"}), (b"b", {"c2pool 8%", "c2pool", "/P2Pool-DASH/c2pool/"})):
+                v = self.view()
+                v.st.fx_256 = fx
+                v.feed(view)
+                if view == b"b":
+                    g.read_sheet(self.node, v.st, "blocks", 20500, 12, 1000, lambda: None)
+                seen = set()
+                for line in v.raw():
+                    cells = g.cells_of(line)
+                    text = "".join(ch or "\0" for ch, _ in cells)
+                    for m in re.finditer(r"\S*c2pool\S*(?: \d+%)?", text):
+                        with self.subTest(view=view, fx=fx, word=m.group()):
+                            codes = {cells[i][1] for i in range(*m.span())}
+                            self.assertTrue(codes == {own} or all("48;5" in c for c in codes), codes)
+                            seen.add(m.group())
+                self.assertTrue(words <= seen, (view, seen))
+            row = next(x for x in v.raw() if " 20497 " in x)      # the whole line
+            self.assertEqual({c for ch, c in g.cells_of(row.rstrip()) if ch.strip()}, {own})
 
     def test_names_from_the_network(self):
         h = self.node.propose("evil\x1b[31m\x1b]0;title\x07\x9b2J\r\n漢字🎉" + "ю" * 40, 1)
