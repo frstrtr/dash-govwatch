@@ -396,6 +396,46 @@ def block_miner(rpc, st, height):
     return tag
 
 
+def superblock_payouts(rpc, st, height):
+    """What the coinbase of a mined superblock paid: {(address, amount): times}, cached. None when it can't be read."""
+    if height not in st.payouts:
+        try:
+            bh = rpc("getblockhash", height)
+            tx = rpc("getrawtransaction", rpc("getblock", bh, 1)["tx"][0], 1, bh)
+            paid = {}
+            for o in tx["vout"]:
+                spk = o.get("scriptPubKey", {})
+                key = (clean(spk.get("address") or (spk.get("addresses") or [""])[0]), round(float(o["value"]), 8))
+                paid[key] = paid.get(key, 0) + 1
+        except (RuntimeError, OSError, subprocess.TimeoutExpired, KeyError, IndexError, TypeError, ValueError):
+            return None                                  # asked again at the next scan
+        st.payouts[height] = paid
+    return st.payouts[height]
+
+
+def payments(st, rows, r):
+    """The payments of a proposal, oldest first: (number, time, what became of it), a time to come is an estimate.
+
+    A mined superblock "paid" it when its coinbase has an output with the address and amount of the proposal, and
+    "missed" it when not. "unclear": there are fewer such outputs than listed proposals that ask for exactly the same.
+    "?": not looked up yet.
+    """
+    out, ask = [], (r["addr"], round(r["amount"], 8))
+    for height, t in r["past"]:
+        paid = st.payouts.get(height)
+        if paid is None:
+            what = "?"
+        elif not paid.get(ask):
+            what = "missed"
+        else:
+            same = sum(1 for x in rows if (x["addr"], round(x["amount"], 8)) == ask and any(h == height for h, _ in x["past"]))
+            what = "paid" if paid[ask] >= same else "unclear"
+        out.append((len(out) + 1, t, what))
+    for t, is_next in r["coming"]:
+        out.append((len(out) + 1, t, "next" if is_next else "to come"))
+    return out
+
+
 class State:
     def __init__(self):
         self.first = {}       # hash -> absY at start
@@ -424,6 +464,7 @@ class State:
         self.anim = None      # new-block animation phase 0..1, None when idle
         self.miners = {}      # height -> coinbase text
         self.sb_times = {}    # height -> time of a mined superblock
+        self.payouts = {}     # its height -> {(address, amount): times} its coinbase paid
         self.note = ""        # a hint about --highlight, shown in the footer
         self.skip = False     # Esc ends the running show
         self.ascii_tags = False
@@ -1141,10 +1182,11 @@ def poll(rpc, st):
     past, coming = superblocks(rpc, st, sb, cycle, min([max(r["start"], r["created"]) for r in rows] or [now]), now, sb_epoch)
     for r in rows:
         lo, hi = r["start"] - SB_FUDGE, r["end"] + SB_FUDGE
-        paid = sum(1 for t in past if max(lo, r["created"]) <= t <= hi)
-        ahead = [lo <= t <= hi for t in coming]
-        r["npay"] = paid + sum(ahead)
-        r["kpay"] = paid + 1 if ahead[0] else (0 if any(ahead) else r["npay"])
+        r["past"] = [(sb - (i + 1) * cycle, t) for i, t in enumerate(past) if max(lo, r["created"]) <= t <= hi][::-1]
+        r["coming"] = [(t, i == 0) for i, t in enumerate(coming) if lo <= t <= hi]
+        gone = len(r["past"])
+        r["npay"] = gone + len(r["coming"])
+        r["kpay"] = gone + 1 if lo <= coming[0] <= hi else (0 if r["coming"] else r["npay"])
 
     if st.blk_miner is None or st.blk_miner[0] != h:
         st.blk_miner = (h, block_miner(rpc, st, h))
@@ -1333,6 +1375,8 @@ def scan_tempo(rpc, st, rows):
         tn1 += n1
         ty6 += y6
         tn6 += n6
+    for height in sorted({h for r in rows for h, _ in r["past"]}, reverse=True):
+        superblock_payouts(rpc, st, height)
     st.tempo_tot = (c1, ty1, tn1, c6, ty6, tn6)
     st.recent = sorted(recent + list(st.returns), reverse=True)
     # first-seen time drives the fade; votes already there at start are not "new"
@@ -1843,6 +1887,31 @@ def details(st, snap, r, args, paint, W, room, base):
             ("pays to", r["addr"]), ("hash", r["hash"]), ("collateral", r["collateral"])]
     info = [paint("  %-11s" % key, "dim") + val for key, val in info]
 
+    # what became of its payments so far: one line of sums, then every payment
+    cycles, pay = payments(st, snap["rows"], r), []
+    if r["past"] or n > 1:
+        tone = {"paid": ("green",), "missed": ("red",), "next": ("b",), "unclear": ("yellow",)}
+        sums = []
+        for label, group in (("paid", ("paid",)), ("missed", ("missed",)), ("unclear", ("unclear",)),
+                             ("not looked up yet", ("?",)), ("to come", ("next", "to come"))):
+            c = sum(1 for x in cycles if x[2] in group)
+            if c or label in ("paid", "missed") and r["past"] and not any(x[2] == "?" for x in cycles):
+                sums.append(("%d %s" % (c, label), num(c * r["amount"], 2) if c else "", tone.get(label, ()) if c else ("dim",)))
+        pay = [fitting(W, *[paint("  %-11s" % "payments", "dim") + " · ".join(paint(a + (form % b if b else ""), *style) for a, b, style in sums)
+                            for form in (", %s DASH", ", %s", "%.0s")])]        # a narrow screen drops the unit, then the sums
+        line, year = "", day(now)[:4]
+        for i, t, what in cycles:
+            date = day(t)
+            date, year = date[5:] if date[:4] == year else date, date[:4]        # the year where it changes
+            cell = "#%d %s%s " % (i, "~" if what in ("next", "to come") else "", date)
+            cell = cell.rstrip() if what == "to come" else cell + paint(what, *tone.get(what, ("dim",)))
+            if line and 13 + len(plain(line)) + 3 + len(plain(cell)) > W - 1:
+                pay.append(" " * 13 + line)
+                line = ""
+            line += (" · " if line else "") + cell
+        pay.append(" " * 13 + line)
+        info[3:3] = pay
+
     if votes is None:
         body = head + [""] + info + ["", paint("  votes not scanned yet", "dim")]
         return (body + [""] * room)[:room]
@@ -1911,14 +1980,14 @@ def details(st, snap, r, args, paint, W, room, base):
     size = lambda: len(head) + 1 + len(info) + 1 + len(table) + len(facts) + (7 if show_chart else 0) + (4 if show_list else 0)
     every = info
     if size() > room:
-        info = info[:5]
+        info = info[:5 + len(pay)]
     if size() > room:
         show_list = False
     if size() > room:
-        info = info[:3]
+        info = info[:3 + len(pay)]
     if size() > room:
         show_chart = False
-        info = every[:max(3, len(info) + room - size())]        # the lines that the chart doesn't need
+        info = every[:max(3 + min(1, len(pay)), len(info) + room - size())]        # the lines that the chart doesn't need
     extra = max(0, room - size())
     lines = -(-len(votes) // per_line) if show_list else 0       # what the whole list would need
     if show_chart:
