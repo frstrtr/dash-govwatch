@@ -102,14 +102,14 @@ The lines at the bottom of the screen always show the keys that work right now; 
 | `Enter` | open the selected proposal; `Enter` again returns to the list |
 | `p` / `n` | the voters of the selected proposal by voting address / the active nodes that have not voted on it (see [Voters](#voters)); there `←` / `→` take another proposal |
 | `Space` | switch the latest votes under the table between all proposals and the selected one; its votes then follow `↑` / `↓` |
-| `Esc` | back to the list, then to the `--highlight` proposal and the top of the table |
+| `Esc` | back to the list; there it clears the filter, then the sort and the selection |
 | `Tab` (`Shift-Tab` back) | move the keys to the changes seen this session, then to the latest votes, then back to the table; in the changes `↑` / `↓`, `PgUp` / `PgDn` and `Home` / `End` scroll and `Enter` or `Space` opens the list on the whole screen; in the latest votes they move a cursor and `Enter` opens the vote under it in full (see [Vote details](#vote-details)); `Esc` goes back |
 | `c` / `v` | open the changes seen this session / the latest votes on the whole screen; the same key again returns (`Tab` there goes through the four lists) |
 | `b` / `B` | the recent blocks / the superblocks on the whole screen (see [Blocks and superblocks](#blocks-and-superblocks)) |
-| `←` / `→` (`h` / `l`) | in the latest votes and the blocks on the whole screen: choose a column |
+| `←` / `→` (`h` / `l`) | in the proposal table and in the votes and blocks on the whole screen: choose a column |
 | `s` / `r` | there: sort by the chosen column (again: reverse) / reverse the order; without a chosen column `s` takes the next one; a click on a column title sorts as well |
-| `=` | there: only the votes with the value under the cursor in the chosen column; the same again takes it back |
-| `/` | in the latest votes: filter them (see [Sort and filter](#sort-and-filter)) |
+| `=` | there: only the rows with the value under the cursor in the chosen column; the same again takes it back |
+| `/` | there: type a filter (see [Sort and filter](#sort-and-filter) and [the proposals](#sort-and-filter-the-proposals)) |
 | `f` | fire a show; `Esc` ends a running one |
 | `q` (or `Ctrl-C`) | quit; `Ctrl-Z` puts the view aside and `fg` brings it back |
 | mouse | a click selects a proposal, a double click opens it, a click in the details goes back to the list, the wheel moves the selection; over the changes or the latest votes the wheel scrolls that list, a click on its title opens it on the whole screen and a click there goes back, a click on a vote selects it and a double click opens it |
@@ -222,6 +222,14 @@ For example `no evo orchard` leaves the No votes of evonodes on proposals with "
 `Enter` keeps the filter, `Esc` clears it. Sort and filter stay when you leave the list and come back;
 the list under the table always shows every vote, newest first.
 
+### Sort and filter the proposals
+
+The same keys work in the proposal table: `←` / `→` choose a column, `s` sorts by it, `r` reverses,
+`=` keeps only the rows with the value under the cursor, `/` types a filter, and a click on a title
+sorts too. A word looks into the name, hash, status, address and url. A column takes a value:
+`absy>300`, `no<50`, `dash>100`, `status:short`. The `#` stays the rank by absY. The details and the
+pages of the voters go through the rows in the order shown. `Esc` clears the filter, then the sort.
+
 ### Blocks and superblocks
 
 `b` lists the recent blocks: height, time, gap to the block before, pool, transactions, size, fees,
@@ -230,8 +238,15 @@ DASH paid, the budget, the share used and what was left, and the pool that mined
 the title sums up what is listed: the share of each pool, the usual gap, or the money paid.
 
 Both sort and filter like the votes. The columns take numbers too: `gap>10` (minutes), `txs>50`,
-`size>20` (kB), `pool:viabtc`, `used<90`, `time>2026`. `Enter` opens a block with its hash, difficulty
-and coinbase outputs; at a superblock they carry the names of the proposals that are still listed.
+`size>20` (kB), `pool:viabtc`, `used<90`, `time>2026`. `Enter` opens a block:
+
+- hash, difficulty, ChainLock and size
+- its payouts: what the coinbase pays to the miner, the masternode, the Platform credit pool and, at a
+  superblock, to each proposal, by name while it is still listed
+- its transactions: txid, kind (payment, CoinJoin mixing, quorum commitment, Platform deposit or
+  withdrawal, node registration or update), bytes, inputs, outputs, DASH out, fee and InstantSend
+
+`PgUp` / `PgDn`, `Home` / `End` and the wheel scroll there, `↑` / `↓` go to the next block.
 
 The blocks are read when a list is opened the first time, newest first (`--blocks N`, default 576,
 about a day). After that only new ones are asked for.

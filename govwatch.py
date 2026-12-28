@@ -25,7 +25,7 @@ Keys
                       nodes that voted elsewhere lately but not on it; Left / Right: other proposals
   Space               the latest votes under the table: only those on the selected proposal (they
                       follow Up / Down), Space again: all of them
-  Esc                 back to the list, then to the --highlight proposal and the top of the table
+  Esc                 back to the list; there it clears the filter, then the sort and the selection
   Tab                 move the keys to the changes list, the latest votes, and back to the table;
                       in the changes Up / Down, PgUp / PgDn, Home / End scroll, Enter or Space
                       opens the list on the whole screen; in the latest votes they move the
@@ -34,12 +34,12 @@ Keys
   c / v               open the changes seen this session / the latest votes on the whole screen
   b / B               the recent blocks / the superblocks on the whole screen, with the same keys
                       to sort and filter; numbers and dates also take > and < (gap>10 used<90)
-  Left / Right        votes on the whole screen: choose a column (h / l too)
+  Left / Right        the proposal table and the lists on the whole screen: choose a column (h / l too)
   s / r               there: sort by the chosen column, again: reverse the order; without a chosen
                       one s takes the next column (a click on a column title sorts as well)
-  =                   there: only the votes with the value under the cursor in the chosen column
+  =                   there: only the rows with the value under the cursor in the chosen column
                       (this voter, this proposal, this day...); the same again takes it back
-  /                   votes: type words to filter them; yes, no, abstain, return, evonode (evo, x4)
+  /                   there: type words to filter (absy>300, status:short); in the votes yes, no, abstain, return, evonode (evo, x4)
                       and masternode (mn, x1) match the vote and the node type, anything else a
                       part of the date, voter or proposal; with a chosen column the text is for that
                       column (voter:0bbf); Enter keeps the filter, Esc clears it
@@ -468,10 +468,44 @@ def read_superblock(rpc, height):
     return b
 
 
-def read_sheet(rpc, st, name, tip, depth, cycle, told):
+TX_TYPES = {1: "node registration", 2: "node service update", 3: "node owner update", 4: "node revocation", 5: "coinbase",
+            6: "quorum commitment", 7: "fork signal", 8: "Platform deposit", 9: "Platform withdrawal"}
+MIXED = (1000010000, 100001000, 10000100, 1000010, 100001)      # the CoinJoin denominations in duffs
+
+
+def tx_kind(tx):
+    """What a transaction does, from its type; a plain one with as many inputs as outputs, all of one denomination, is CoinJoin."""
+    kind = int(tx.get("type", 0))
+    if kind:
+        return TX_TYPES.get(kind, "type %d" % kind)
+    outs = {int(round(float(o["value"]) * 1e8)) for o in tx["vout"]}
+    if len(tx["vout"]) > 2 and len(tx["vin"]) == len(tx["vout"]) and len(outs) == 1 and outs <= set(MIXED):
+        return "CoinJoin mixing"
+    return "payment"
+
+
+def read_txs(rpc, block_hash):
+    """The transactions of a block and who its coinbase pays as masternode:
+    ([(txid, kind, bytes, inputs, outputs, DASH out, fee, InstantSend lock)...], {(address, duffs)}, proTxHash)."""
+    out = []
+    for tx in rpc("getblock", block_hash, 2)["tx"]:
+        out.append((clean(tx["txid"]), tx_kind(tx), int(tx["size"]), len(tx["vin"]), len(tx["vout"]),
+                    sum(float(o["value"]) for o in tx["vout"]), float(tx.get("fee") or 0), bool(tx.get("instantlock_internal"))))
+    payees, protx = set(), ""
+    try:
+        for m in rpc("masternode", "payments", block_hash)[0]["masternodes"]:
+            protx = clean(m.get("proTxHash", ""))
+            payees |= {(clean(x["address"]), int(x["amount"])) for x in m["payees"]}
+    except (RuntimeError, KeyError, IndexError, TypeError, ValueError):
+        pass                                             # the outputs stay without that name
+    return out, payees, protx
+
+
+def read_sheet(rpc, st, name, tip, depth, cycle, told, wanted=lambda: True):
     """Read what is missing of the blocks or superblocks, newest first; `told` is called now and then to show them.
 
-    A block whose child names another parent was replaced: it is read again.
+    A block whose child names another parent was replaced: it is read again. Stops when the list is not `wanted` any more
+    and returns False; what was read stays, and the next call goes on from there.
     """
     store, step = (st.blocks, 1) if name == "blocks" else (st.sblocks, cycle)
     want = [h for h in range(tip, tip - step * (depth + (step == 1)), -step) if h > 0]
@@ -480,6 +514,9 @@ def read_sheet(rpc, st, name, tip, depth, cycle, told):
         b = store.get(h)
         stale = b is None or (step == 1 and child and child[5]["prev"] != b[4]) or (b[5]["lock"] == "no" and i < 6)
         if stale:
+            if not wanted():
+                st.block_note = ""
+                return False
             store[h] = b = read_block(rpc, h) if step == 1 else read_superblock(rpc, h)
         child = b
         if stale and i % 12 == 11:
@@ -491,6 +528,7 @@ def read_sheet(rpc, st, name, tip, depth, cycle, told):
     st.block_note = ""
     block_items(st, name, want)
     told()
+    return True
 
 
 def block_items(st, name, want):
@@ -545,8 +583,20 @@ def payments(st, rows, r):
 
 
 def sheet(st):
-    """Which of the SHEETS the keys and the drawing are about."""
-    return st.expand if st.expand in SHEETS else "votes"
+    """Which of the SHEETS (or "table", the proposals) the keys and the drawing are about."""
+    return st.at if st.at else st.expand if st.expand in SHEETS else "votes"
+
+
+class on_table:
+    """with on_table(st): the sort, filter and column of the proposal table instead of those of the lists."""
+    def __init__(self, st):
+        self.st = st
+
+    def __enter__(self):
+        self.was, self.st.at = self.st.at, "table"
+
+    def __exit__(self, *_):
+        self.st.at = self.was
 
 
 def per_sheet(name):
@@ -555,6 +605,7 @@ def per_sheet(name):
 
 
 class State:
+    at = None                           # see on_table
     vsel = per_sheet("vsel")            # key (vote hash, RETURN key, block hash) of the selected line
     vitem = per_sheet("vitem")          # that line, kept for when it is replaced
     vsort = per_sheet("vsort")          # the column a list on the whole screen is sorted by, and is its order reversed
@@ -619,9 +670,14 @@ class State:
         self.focus = "table"  # where the arrow keys go: the table, or one of the LISTS under it
         self.expand = None    # one of the LISTS shown on the whole screen in place of the table
         self.sheets = {n: dict(vsel=None, vitem=None, vsort=("time", False), vfilter="", vcol=None, vcache=None) for n in SHEETS}
+        self.sheets["table"] = dict(self.sheets["votes"], vsort=("rank", False))
+        self.table_at = {}    # table column on screen -> where it starts
+        self.table_from = []  # the proposals the table is made from, by absY
         self.blocks = {}      # height -> a line of the block list, see read_block()
         self.sblocks = {}     # the same for the superblocks, see read_superblock()
         self.sheet_items = {"blocks": [], "superblocks": []}       # their lines, newest first
+        self.txs = {}         # block hash -> what read_txs() found in it, for the blocks opened lately
+        self.btop, self.bpage, self.brows = 0, 1, 0      # the opened block: first line shown, lines per page, lines in all
         self.block_note = ""  # what is still being read, or why it can't be
         self.scroll = {n: 0 for n in VIEWS}       # first item shown of each list (0 = the newest)
         self.anchor = {n: None for n in VIEWS}    # the item at the top of a scrolled list: it stays there when newer ones come
@@ -1314,6 +1370,9 @@ def poll(rpc, st):
                          no=int(p.get("NoCount", 0)), ab=int(p.get("AbstainCount", 0))))
     rows.sort(key=lambda r: (r["abs"], r["hash"]), reverse=True)        # equal absY: Dash Core takes the greater hash first
 
+    for i, r in enumerate(rows):
+        r["rank"] = i + 1
+
     # multi-month proposals: payment k of n, counted in superblocks that fall into the payment window
     past, coming = superblocks(rpc, st, sb, cycle, min([max(r["start"], r["created"]) for r in rows] or [now]), now, sb_epoch)
     for r in rows:
@@ -1739,7 +1798,9 @@ def move_selection(st, rows, key):
         st.detail = False
         return True
     if key == "esc":
-        changed = st.nav
+        with on_table(st):
+            changed = st.nav or st.vsort != ("rank", False) or st.vcol is not None
+            st.vsort, st.vcol = ("rank", False), None
         st.highlight, st.nav, st.top = st.home, False, 0
         return changed
     if not rows or key not in ("up", "down", "pgup", "pgdn", "home", "end"):
@@ -1819,7 +1880,55 @@ SUPER_COLS = (("height", 3, lambda st, b: b[1], True), ("time", 13, lambda st, b
               ("pool", 86, lambda st, b: b[2].lower(), False), ("miner", 102, lambda st, b: b[5]["miner"].lower(), False))
 
 
+STATUS_ORDER = ("IN-TRIG", "FUND", "not-in-T", "nobudget", "short", "later", "ended")
+# the proposal table: what the filter calls a column, its title, what to sort by, does it start with the greatest
+TABLE_COLS = (("rank", "#", lambda st, r: r["rank"], False), ("proposal", "proposal", lambda st, r: r["name"].lower(), False),
+              ("dash", "DASH", lambda st, r: r["amount"], True), ("pays", "pays", lambda st, r: (r["npay"], r["kpay"]), True),
+              ("absy", "absY", lambda st, r: r["abs"], True), ("yes", "yes", lambda st, r: r["yes"], True), ("no", "no", lambda st, r: r["no"], True),
+              ("ab", "ab", lambda st, r: r["ab"], True), ("run", "run", lambda st, r: r["drun"] or 0, True), ("poll", "poll", lambda st, r: r["dpoll"] or 0, True),
+              ("1h", "1h y/n", lambda st, r: net_votes(st, r, 0), True), ("6h", "6h y/n", lambda st, r: net_votes(st, r, 2), True),
+              ("status", "status", lambda st, r: (STATUS_ORDER.index(r["status"].split()[0]), -r["abs"]), False),
+              ("trend", "trend", lambda st, r: trend_move(st, r), True))
+
+
+def net_votes(st, r, i):
+    """Yes minus no of the last hour (i = 0) or six hours (i = 2)."""
+    tp = st.tempo.get(r["hash"])
+    return tp[i] - tp[i + 1] if tp else 0
+
+
+def trend_move(st, r):
+    series = st.trend.get(r["hash"])
+    return series[-1] - series[0] if series else 0
+
+
+def table_rows(st, rows):
+    """The proposals as the table shows them: filtered and sorted; as they come, by absY, when nothing is chosen."""
+    st.table_from = rows
+    with on_table(st):
+        words = st.vfilter.lower().split()
+        if words:
+            rows = [r for r in rows if vote_match(st, r, words)]
+        if st.vsort != ("rank", False):
+            by, big = next(c[2:] for c in TABLE_COLS if c[0] == st.vsort[0])
+            rows = sorted(rows, key=lambda r: by(st, r), reverse=big != st.vsort[1])
+    return rows
+
+
+def table_place(st, rows, r):
+    """'3 of 12': where a proposal stands in the table."""
+    rows = table_rows(st, rows)
+    return "%d of %d" % (rows.index(r) + 1, len(rows)) if r in rows else "not in the filter"
+
+
+def table_keys(st):
+    """The arrow keys move in the proposal table."""
+    return not (st.expand or st.detail or st.vdetail or st.who) and st.focus == "table"
+
+
 def sheet_cols(st):
+    if sheet(st) == "table":
+        return tuple((c[0], st.table_at[c[0]]) + c[2:] for c in TABLE_COLS if c[0] in st.table_at)
     return {"blocks": BLOCK_COLS, "superblocks": SUPER_COLS}.get(sheet(st), VOTE_COLS)
 
 
@@ -1835,6 +1944,14 @@ def col_word(st, word):
 
 def col_values(st, v, col):
     """What a vote or a block shows in a column, in lower case; the first one is what the key = filters by."""
+    if sheet(st) == "table":
+        if col == "proposal":
+            return [v["name"].lower().replace(" ", "_"), v["hash"], v["name"].lower()]
+        if col == "status":
+            return [v["status"].split()[0].lower(), v["status"].lower()]
+        if col == "pays":
+            return ["%d/%d" % (v["kpay"], v["npay"])]
+        return ["%g" % round(next(c[2] for c in TABLE_COLS if c[0] == col)(st, v), 2)]
     if sheet(st) != "votes":
         d = v[5]
         if col == "time":
@@ -1889,7 +2006,9 @@ def vote_match(st, v, words):
             if v[field] != value:
                 return False
             continue
-        if text is None and sheet(st) != "votes":
+        if text is None and sheet(st) == "table":
+            text = " ".join((v["name"], v["hash"], v["status"], v["addr"], v["url"])).lower()
+        elif text is None and sheet(st) != "votes":
             text = " ".join(x for c in ("height", "time", "pool", "miner") for x in col_values(st, v, c)) + " " + v[4]
         elif text is None:
             text = " ".join((time.strftime("%m-%d %H:%M", time.gmtime(v[0] + st.utc_offset * 3600)), v[5], v[1], st.names.get(v[1], ""))).lower()
@@ -1920,12 +2039,20 @@ def votes_shown(st):
 
 def first_vote(st):
     """Another sort or filter: start again from the top."""
+    if sheet(st) == "table":
+        rows, st.top = table_rows(st, st.table_from), 0
+        if rows:
+            st.highlight, st.nav = rows[0]["hash"], True
+        return
     st.scroll[sheet(st)], st.anchor[sheet(st)], st.vsel = 0, None, None
     move_vote(st, None)
 
 
 def type_filter(st, ch):
     """One typed character of the filter. True when the screen has to change."""
+    if not st.expand and not st.at:                      # it belongs to the table
+        with on_table(st):
+            return type_filter(st, ch)
     old = st.vfilter
     if ch in (b"\r", b"\n"):
         st.typing = False
@@ -1962,7 +2089,16 @@ def move_vote(st, key, step=0):
 
 
 def vote_detail_key(st, k, now):
-    """Keys in the details of a vote: up and down go to the next one, Enter, Esc or a click go back."""
+    """Keys in the details of a vote or block: up and down go to the next one, Enter, Esc or a click go back.
+    A block scrolls with the wheel, PgUp, PgDn, Home and End: its transactions can be many."""
+    if sheet(st) != "votes":
+        step = {"pgup": -st.bpage, "pgdn": st.bpage, "home": -st.brows, "end": st.brows}.get(k)
+        if k[0] == "wheel":
+            step = WHEEL_STEP * k[2]
+        if step is not None:
+            was, st.btop = st.btop, max(0, min(st.btop + step, st.brows - st.bpage))
+            return st.btop != was
+        st.btop = 0                                      # another block, or back
     if isinstance(k, tuple) and k[0] == "wheel":
         return move_vote(st, None, k[2])
     if isinstance(k, tuple):
@@ -1986,6 +2122,7 @@ def vote_detail_key(st, k, now):
 
 def handle_key(st, rows, k, now):
     """One key or mouse event. True when the screen has to change."""
+    rows = table_rows(st, rows)
     if st.who:
         if k not in VIEWS:
             return who_key(st, rows, k, now)
@@ -1993,6 +2130,14 @@ def handle_key(st, rows, k, now):
     elif k in ("voters", "silent"):
         return open_who(st, rows, k)
     was, chosen = st.expand, st.highlight
+    if table_keys(st) or (k[0] == "click" and not (st.expand or st.detail or st.vdetail) and k[1] == st.vhead):
+        with on_table(st):
+            hit = view_key(st, k)
+        if hit is not None:
+            if st.vone and st.highlight != chosen:       # the votes under the table follow
+                top_votes(st)
+            return hit
+        rows = table_rows(st, rows)                      # the filter may be over
     if k == "space":
         if st.expand or st.detail or st.vdetail or st.focus == "changes":
             k = "open"
@@ -2084,14 +2229,20 @@ def other_words(st):
 
 def only_value(st):
     """Keep the votes that have the value under the cursor in the chosen column; the same again takes that back."""
-    item = next((v for v in votes_shown(st) if v[4] == st.vsel), None)
+    if sheet(st) == "table":
+        item = next((r for r in st.table_from if st.highlight and r["hash"].startswith(st.highlight)), None)
+    else:
+        item = next((v for v in votes_shown(st) if v[4] == st.vsel), None)
     if st.vcol is None or item is None or not col_values(st, item, st.vcol)[0]:
         return False
     rest, own = other_words(st)
     word = "%s=%s" % (st.vcol, col_values(st, item, st.vcol)[0])
     st.vfilter = " ".join(rest + ([word] if own != [word] else []))
     first_vote(st)
-    st.vsel = item[4]                                    # the cursor stays on its vote
+    if sheet(st) == "table":                             # the cursor stays where it is
+        st.highlight = item["hash"]
+    else:
+        st.vsel = item[4]
     return True
 
 
@@ -2326,7 +2477,7 @@ def details(st, snap, r, args, paint, W, room, base):
     good = s in ("FUND", "IN-TRIG")
 
     # title and the bar to the threshold
-    title = "▶ %d of %d  %s" % (snap["rows"].index(r) + 1, len(snap["rows"]), r["name"])
+    title = "▶ %s  %s" % (table_place(st, snap["rows"], r), r["name"])
     head = [paint(title, *mark) + "   " + paint(s, "green" if good else "yellow", "b")]
     left = "absY %d of %d " % (r["abs"], thr)
     if need:
@@ -2540,7 +2691,9 @@ def key_help(st, args):
     if st.typing:
         return [("Enter", "keep the filter"), ("Esc", "clear it"), ("Backspace", "delete"), ("Ctrl-U", "empty"), ("↑/↓", "select")]
     if st.vdetail:
-        out = [("↑/↓", "other votes" if sheet(st) == "votes" else "other blocks")] + back + move + ends + lists
+        out = [("↑/↓", "other votes")] + back + move + ends + lists
+        if sheet(st) != "votes":
+            out = [("↑/↓", "other blocks"), ("PgUp/PgDn", "scroll")] + back + [("Home/End", "top/bottom")] + lists
     elif st.expand in SHEETS:
         noun, letter = ("vote", "v") if st.expand == "votes" else ("block", "b" if st.expand == "blocks" else "B")
         others = [x for x in lists if x[0] != letter]
@@ -2563,7 +2716,12 @@ def key_help(st, args):
         elif st.focus == "changes":
             out = [("↑/↓", "scroll"), ("Enter", "whole screen"), ("Esc", "table"), ("Tab", "next list")] + lists[1:] + move + ends
         else:
-            out = [("↑/↓", "select"), ("Enter", "details"), ("p", "votes by address"), ("n", "who has not voted"), votes, ("Tab", "to the lists")] + lists + ([("Esc", "reset")] if st.nav else []) + move + ends
+            with on_table(st):
+                col, words, moved = st.vcol, st.vfilter, st.nav or st.vsort != ("rank", False)
+            out = [("↑/↓", "select"), ("Enter", "details"), ("p", "votes by address"), ("n", "who has not voted"), votes, ("←/→", "column"),
+                   ("s", "sort by it" if col else "sort by the next column"), ("r", "reverse")] + ([("=", "only this " + col)] if col else [])
+            out += [("/", "change the filter" if words else "filter")] + ([("Esc", "clear the filter" if words else "reset")] if words or moved else [])
+            out += [("Tab", "to the lists")] + lists + move + ends
     if not args.no_anim:
         out = [("Esc", "end the show")] + [(x[0].replace("/Esc", "").replace("Esc/", ""), x[1]) for x in out if x[0] != "Esc"] if st.anim is not None else out + [("f", "show")]
     if st.mouse:
@@ -2691,16 +2849,34 @@ def page(st, snap, args, paint, err, W, H):
         bar_w = 0
     scale = float(max([snap["thr"] * 1.3] + [r["abs"] for r in snap["rows"]]))
 
-    hdr = "%3s %-*s %8s %5s %5s %5s %4s %3s %5s" % ("#", name_w, "proposal", "DASH", "pays", "absY", "yes", "no", "ab", "run")
-    if poll_col:
-        hdr += " %5s" % "poll"
-    if tempo_cols:
-        hdr += " %8s %8s" % ("1h y/n", "6h y/n")
-    hdr += " %-9s " % "status"
-    hdr += "%-*s" % (bar_w, "absY vs threshold ┃ %d" % snap["thr"]) if bar_w else ""
-    if spark_w:
-        hdr += " %dh Δ trend" % TREND_H
-    out.append(paint(trunc(hdr, W), "b"))
+    with on_table(st):
+        chosen, (by, back), words = st.vcol, st.vsort, st.vfilter
+    if (words or (st.typing and not st.expand)) and st.anim is None:       # in the empty line above the titles
+        found = "  %d of %d proposals  " % (len(table_rows(st, snap["rows"])), len(snap["rows"]))
+        text = paint("  FILTER ", "b", "cyan") + paint(words, "b", "yellow") + (paint("▏", "b") if st.typing else "") + paint(found, "cyan")
+        out[-1] = fitting(W, text + ("words: a part of a name, hash, status, address or url; or a column: absy>300  no<50  status:short" if st.typing else ""), text)
+    st.vhead, hdr, at = len(out), "", 0
+    st.table_at = {}
+    for name, size, right in (("rank", 3, True), ("proposal", name_w, False), ("dash", 8, True), ("pays", 5, True), ("absy", 5, True), ("yes", 5, True),
+                              ("no", 4, True), ("ab", 3, True), ("run", 5, True), ("poll", 5 * poll_col, True), ("1h", 8 * tempo_cols, True),
+                              ("6h", 8 * tempo_cols, True), ("status", 9, False), ("trend", spark_w, False)):
+        if name == "trend":
+            text = "absY vs threshold ┃ %d" % snap["thr"] if bar_w else ""
+            hdr += paint(" " + trunc(text, bar_w).ljust(bar_w) if bar_w else " ", "b")
+            at += 1 + bar_w
+        if not size:
+            continue
+        _, title, _, big = next(c for c in TABLE_COLS if c[0] == name)
+        title = "%dh Δ trend" % TREND_H if name == "trend" else title
+        mark = ("▼" if big != back else "▲") if name == by and (by, back) != ("rank", False) else ""
+        title = mark + title if right else title + (" " + mark if mark else "")
+        gap = " " if at else ""
+        style = ("b", "cyan", "rev") if name == chosen else (("b", "cyan") if mark else ("b",))
+        pad = " " * (size - width(title)) if name != "trend" else ""
+        hdr += gap + (pad if right else "") + paint(title, *style) + ("" if right else pad)
+        st.table_at[name] = at + 1 if at else 0
+        at += len(gap) + max(size, width(title))
+    out.append(clip_ansi(hdr, W - 1))
 
     trig_lines = []
     if snap["trigs"]:
@@ -2724,13 +2900,13 @@ def page(st, snap, args, paint, err, W, H):
     ev_min = 6
     room = H - len(out) - 1 - len(trig_lines) - (ev_min + 2) - 1
     maxrows = args.rows if args.rows else max(5, room)
-    rows = snap["rows"]
+    rows = table_rows(st, snap["rows"])
     shown = visible_rows(st, rows, maxrows)
     st.rowpos.clear()           # only the rows on screen can carry a show
 
     epic = paint.on and st.fx_256
     for r in shown:
-        i = rows.index(r) + 1
+        i = r["rank"]
         hl = bool(st.highlight) and r["hash"].startswith(st.highlight)
         home = not hl and bool(st.home) and r["hash"].startswith(st.home)
         s = r["status"]
@@ -2789,6 +2965,8 @@ def page(st, snap, args, paint, err, W, H):
             line = line_of([(ch, EPIC["row"] + ";" + (code or EPIC["text"])) for ch, code in cells])
         out.append(line)
     st.lines = {pos[0]: hh for hh, pos in st.rowpos.items()}
+    if not rows and words:
+        out.append("    no proposal matches the filter")
     if len(rows) > len(shown):
         first = st.top if st.nav else 0
         above, below = first, len(rows) - len(shown) - first
@@ -2907,7 +3085,7 @@ def block_sums(name, items, room):
 
 
 def block_details(st, snap, args, paint, W, room):
-    """The selected block in full: exactly `room` lines."""
+    """The selected block in full, with its payouts and transactions: exactly `room` lines, the title stays while the rest scrolls."""
     off, items = args.utc_offset, votes_shown(st)
     pos = next((i for i, b in enumerate(items) if b[4] == st.vsel), None)
     b = items[pos] if pos is not None else st.vitem
@@ -2927,16 +3105,42 @@ def block_details(st, snap, args, paint, W, room):
         out.append(row("budget", "%s DASH, paid %s (%.1f%%), unused %s" % (num(d["budget"], 2), num(d["paid"], 2), d["used"], num(d["unused"], 2))))
     names = {}
     for r in snap["rows"]:
-        names.setdefault((r["addr"], round(r["amount"], 8)), []).append((r["name"], any(h == b[1] for h, _ in r["past"])))
-    out += ["", paint("  COINBASE PAYS %d OUTPUTS" % len(outs), "b")]
-    left = room - len(out)
-    for i, (a, v) in enumerate(outs):
-        if i == left - 1 and len(outs) > left:
-            out.append(paint("  %d more, a taller window shows them" % (len(outs) - i), "dim"))
-            break
-        known = [n for n, due in names.get((a, round(v, 8)), []) if due]
-        out.append("  %16s  %-36s %s" % (num(v, 8), a or "no address (Platform credit pool)", " or ".join(known) if big else ""))
-    return (out + [""] * room)[:room]
+        if any(h == b[1] for h, _ in r["past"]):
+            names.setdefault((r["addr"], round(r["amount"], 8)), []).append(r["name"])
+    txs, payees, protx = st.txs.get(b[4]) or (None, set(), "")
+    out += ["", paint("  PAYOUTS: THE COINBASE HAS %d OUTPUTS" % len(outs), "b")]
+    for a, v in outs:
+        sat = int(round(v * 1e8))
+        if big and sat and sat % 1000000 == 0 and d["count"] >= 0:
+            who = "proposal " + (" or ".join(names.get((a, round(v, 8)), [])) or "that is no longer listed")
+        elif not a:
+            who = "Platform credit pool"
+        elif (a, sat) in payees:
+            who = "masternode " + (protx if W >= 132 else protx[:12] + "…")
+        else:
+            who = "miner" if payees else ""
+        out.append("  %16s  %-35s %s" % (num(v, 8), a or "-", who))
+    out.append("")
+    if txs is None:
+        out.append(paint("  TRANSACTIONS", "b") + "  asking the node…" if not st.block_note.startswith("can't") else "  " + st.block_note)
+    else:
+        kinds = {}
+        for x in txs:
+            kinds[x[1]] = kinds.get(x[1], 0) + 1
+        what = " · ".join("%d %s" % (n, k) for k, n in sorted(kinds.items(), key=lambda x: (-x[1], x[0])))
+        out.append(paint("  %d TRANSACTIONS" % len(txs), "b") + "  " + what)
+        chars = 64 if W >= 150 else 16 if W >= 100 else 8
+        out.append(paint("  %4s  %s  %-19s  %7s  %4s  %4s  %16s  %10s  %s" % ("#", "txid".ljust(chars + (chars < 64)), "kind", "bytes", "in", "out", "DASH out", "fee", "InstantSend" if W >= 160 else "IS lock"), "b"))
+        for i, (txid, kind, size, n_in, n_out, total, fee, locked) in enumerate(txs):
+            out.append("  %4d  %s  %-19s  %7d  %4d  %4d  %16s  %10.8f  %s" % (i + 1, txid if chars == 64 else txid[:chars] + "…", kind, size, n_in, n_out, num(total, 8), fee,
+                                                                            "yes" if locked else "-"))
+    head, body = out[:1], out[1:]
+    st.bpage, st.brows = max(1, room - 1), len(body)
+    st.btop = max(0, min(st.btop, len(body) - st.bpage))
+    below = len(body) - st.btop - st.bpage
+    more = " · ".join(x for x in ("▲ %d lines" % st.btop if st.btop else "", "▼ %d lines" % below if below > 0 else "") if x)
+    head[0] += "   " + paint(more, "cyan") if more else ""
+    return (head + body[st.btop:st.btop + st.bpage] + [""] * room)[:room]
 
 
 def list_box(st, snap, args, paint, W, name, n, base, full=False):
@@ -3006,7 +3210,7 @@ def who_page(st, snap, r, args, paint, W, room):
     now, off = snap["now"], args.utc_offset
     mark = (EPIC["name"],) if paint.on and st.fx_256 else ("magenta", "b")
     who, need = voters(st, r, now), max(0, snap["thr"] - r["abs"])
-    title = paint("▶ %d of %d  %s" % (snap["rows"].index(r) + 1, len(snap["rows"]), r["name"]), *mark)
+    title = paint("▶ %s  %s" % (table_place(st, snap["rows"], r), r["name"]), *mark)
     title += "   " + paint("VOTES BY VOTING ADDRESS" if st.who == "votes" else "HAVE NOT VOTED ON IT YET", "b", "cyan")
     if who is None:
         return ([title, "", "  the votes and the node list are not read yet"] + [""] * room)[:room]
@@ -3541,15 +3745,36 @@ def main():
             if done.get(name, (0, 0))[0] == tip and not (unlocked and time.time() - done[name][1] > 10):
                 continue
             try:
-                read_sheet(ask, st, name, tip, args.blocks if name == "blocks" else SUPERBLOCKS, last["cycle"], told)
-                done[name] = (tip, time.time())
+                if read_sheet(ask, st, name, tip, args.blocks if name == "blocks" else SUPERBLOCKS, last["cycle"], told, lambda: st.expand == name):
+                    done[name] = (tip, time.time())
             except (RuntimeError, OSError, KeyError, IndexError, TypeError, ValueError) as e:
                 st.block_note = "can't read the blocks: " + one_line(e)[:80]
                 told()
                 time.sleep(10)
 
+    def read_opened():
+        """Read the transactions of the block that is open, apart from the lists: those can take a while."""
+        ask, failed = Rpc(args.cli), (None, 0.0)
+        while True:
+            time.sleep(0.2)
+            key = st.vsel if st.vdetail and st.expand in ("blocks", "superblocks") else None
+            if not key or key in st.txs or (failed[0] == key and time.time() - failed[1] < 10):
+                continue
+            try:
+                found = read_txs(ask, key)
+            except (RuntimeError, OSError, KeyError, IndexError, TypeError, ValueError):
+                failed = (key, time.time())
+                continue
+            with lock:
+                while len(st.txs) >= 50:
+                    del st.txs[next(iter(st.txs))]
+                st.txs[key] = found
+            keyed.set()
+            wake.set()
+
     if st.keys:
         threading.Thread(target=read_blocks, daemon=True).start()
+        threading.Thread(target=read_opened, daemon=True).start()
     threading.Thread(target=ask_node, daemon=True).start()
     wake.set()
     try:
