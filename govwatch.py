@@ -2210,8 +2210,8 @@ def list_items(st, name):
     return votes_shown(st), lambda v: v[4]
 
 
-def list_line(st, snap, args, paint, name, item, full):
-    """One item of a list; `full` (the list on the whole screen) adds the date and the voter."""
+def list_line(st, snap, args, paint, name, item, full, W):
+    """One item of a list; `full` (the list on the whole screen) adds the date."""
     now, off = snap["now"], args.utc_offset
     hl_name = (EPIC["name"],) if paint.on and st.fx_256 else ("magenta", "b")
     stamp = lambda t: time.strftime("%m-%d %H:%M" + (":%S" if name == "changes" else ""), time.gmtime(t + off * 3600))
@@ -2223,15 +2223,13 @@ def list_line(st, snap, args, paint, name, item, full):
             txt = paint(txt, *item[3])
         return "  %s  %s" % (stamp(ts) if full else hm(ts, off), txt)
     t, hh, outc, w, vk, voter = item[:6]
-    kind = "evonode" if w >= 4 else "masternode"
+    txid, _, idx = voter.partition("-")
+    chars = 12 if full or W >= 100 else 8       # of the voter's transaction id: a narrow screen keeps room for the proposal
+    kind = "%-10s  %s" % ("evonode" if w >= 4 else "masternode", (clean(txid)[:chars] + "…-" + clean(idx)).ljust(chars + 4))
     if outc == "RETURN":        # a node back from a PoSe ban, at the time this script saw it
         age = now - t
-        txid, _, idx = voter.partition("-")
-        node = (clean(txid)[:12] if full else clean(txid)[:8]) + "…-" + clean(idx)
-        if full:
-            kind = "%-10s  %s" % (kind, node.ljust(16))
-        what = "%sback from a PoSe ban%s" % ("" if full else node + " ", ", votes on %d proposal%s" % (item[6], "s" if item[6] > 1 else "") if item[6] else "")
-        vl = "%s %-*s  %-7s %-2s %-10s  %s" % ("●" if age < FRESH_S else "↺", 18 if full else 12, stamp(t) if full else hm(t, off),
+        what = "back from a PoSe ban%s" % (", votes on %d proposal%s" % (item[6], "s" if item[6] > 1 else "") if item[6] else "")
+        vl = "%s %-*s  %-7s %-2s %s  %s" % ("●" if age < FRESH_S else "↺", 18 if full else 12, stamp(t) if full else hm(t, off),
                                               outc, "x%d" % w, kind, what)
         return " " + paint(vl, *(("b", "green") if age < RECENT_S else ("green",)))
     oc = paint("%-7s" % outc, *(("green",) if outc == "yes" else (("red",) if outc == "no" else ("dim",))))
@@ -2242,10 +2240,7 @@ def list_line(st, snap, args, paint, name, item, full):
     tt = "%-*s" % (18 if full else 12, (stamp(t) if full else hm(t, off)) + (" (+%dm)" % ahead if ahead >= 1 else ""))
     tt = paint(tt, "yellow") if ahead >= 1 else tt
     age = now - st.seen.get(vk, 0.0)
-    if full:
-        txid, _, idx = voter.partition("-")
-        kind = "%-10s  %s" % (kind, (clean(txid)[:12] + "…-" + clean(idx)).ljust(16))
-    vl = "%s %s  %s %-2s %-10s  %s" % ("●" if age < FRESH_S else " ", tt, oc, "x%d" % w, kind, nm)
+    vl = "%s %s  %s %-2s %s  %s" % ("●" if age < FRESH_S else " ", tt, oc, "x%d" % w, kind, nm)
     if age < FRESH_S:
         vl = vote_line(paint, vl, outc, "b", "yellow")
     elif age >= RECENT_S:
@@ -2311,7 +2306,7 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
             line += " " * (at - len(plain(line))) + paint(col + (" " + mark if mark else ""), *(("b", "cyan") if mark else ("b",)))
         out.append(line)
     for i, it in enumerate(shown):
-        line = list_line(st, snap, args, paint, name, it, full)
+        line = list_line(st, snap, args, paint, name, it, full, W)
         if name == "votes":
             st.vote_rows[base + 1 + heads + i] = it[4]
             if sel is not None and it[4] == sel:
