@@ -408,6 +408,11 @@ kill "$(cat govstream.pid)"
 At the defaults (10 fps, 2500k cap) the stream uses about 1.6 Mbit/s upload,
 roughly 0.7 of a CPU core and 260 MB of memory.
 
+## Questions and ideas
+
+Ask and discuss in the [thread on the Dash forum](https://www.dash.org/forum/threads/dash-govwatch-live-dash-governance-in-your-terminal-open-source-read-only.69664/).
+Bugs can also go to the [issues](https://github.com/frstrtr/dash-govwatch/issues).
+
 ## Contributing
 
 Open a pull request against `main`. A check (`.github/workflows/attribution.yml`) reads its commits,
