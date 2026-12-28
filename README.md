@@ -230,8 +230,15 @@ DASH paid, the budget, the share used and what was left, and the pool that mined
 the title sums up what is listed: the share of each pool, the usual gap, or the money paid.
 
 Both sort and filter like the votes. The columns take numbers too: `gap>10` (minutes), `txs>50`,
-`size>20` (kB), `pool:viabtc`, `used<90`, `time>2026`. `Enter` opens a block with its hash, difficulty
-and coinbase outputs; at a superblock they carry the names of the proposals that are still listed.
+`size>20` (kB), `pool:viabtc`, `used<90`, `time>2026`. `Enter` opens a block:
+
+- hash, difficulty, ChainLock and size
+- its payouts: what the coinbase pays to the miner, the masternode, the Platform credit pool and, at a
+  superblock, to each proposal, by name while it is still listed
+- its transactions: txid, kind (payment, CoinJoin mixing, quorum commitment, Platform deposit or
+  withdrawal, node registration or update), bytes, inputs, outputs, DASH out, fee and InstantSend
+
+`PgUp` / `PgDn`, `Home` / `End` and the wheel scroll there, `↑` / `↓` go to the next block.
 
 The blocks are read when a list is opened the first time, newest first (`--blocks N`, default 576,
 about a day). After that only new ones are asked for.

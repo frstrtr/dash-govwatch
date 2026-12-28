@@ -468,10 +468,44 @@ def read_superblock(rpc, height):
     return b
 
 
-def read_sheet(rpc, st, name, tip, depth, cycle, told):
+TX_TYPES = {1: "node registration", 2: "node service update", 3: "node owner update", 4: "node revocation", 5: "coinbase",
+            6: "quorum commitment", 7: "fork signal", 8: "Platform deposit", 9: "Platform withdrawal"}
+MIXED = (1000010000, 100001000, 10000100, 1000010, 100001)      # the CoinJoin denominations in duffs
+
+
+def tx_kind(tx):
+    """What a transaction does, from its type; a plain one with as many inputs as outputs, all of one denomination, is CoinJoin."""
+    kind = int(tx.get("type", 0))
+    if kind:
+        return TX_TYPES.get(kind, "type %d" % kind)
+    outs = {int(round(float(o["value"]) * 1e8)) for o in tx["vout"]}
+    if len(tx["vout"]) > 2 and len(tx["vin"]) == len(tx["vout"]) and len(outs) == 1 and outs <= set(MIXED):
+        return "CoinJoin mixing"
+    return "payment"
+
+
+def read_txs(rpc, block_hash):
+    """The transactions of a block and who its coinbase pays as masternode:
+    ([(txid, kind, bytes, inputs, outputs, DASH out, fee, InstantSend lock)...], {(address, duffs)}, proTxHash)."""
+    out = []
+    for tx in rpc("getblock", block_hash, 2)["tx"]:
+        out.append((clean(tx["txid"]), tx_kind(tx), int(tx["size"]), len(tx["vin"]), len(tx["vout"]),
+                    sum(float(o["value"]) for o in tx["vout"]), float(tx.get("fee") or 0), bool(tx.get("instantlock_internal"))))
+    payees, protx = set(), ""
+    try:
+        for m in rpc("masternode", "payments", block_hash)[0]["masternodes"]:
+            protx = clean(m.get("proTxHash", ""))
+            payees |= {(clean(x["address"]), int(x["amount"])) for x in m["payees"]}
+    except (RuntimeError, KeyError, IndexError, TypeError, ValueError):
+        pass                                             # the outputs stay without that name
+    return out, payees, protx
+
+
+def read_sheet(rpc, st, name, tip, depth, cycle, told, wanted=lambda: True):
     """Read what is missing of the blocks or superblocks, newest first; `told` is called now and then to show them.
 
-    A block whose child names another parent was replaced: it is read again.
+    A block whose child names another parent was replaced: it is read again. Stops when the list is not `wanted` any more
+    and returns False; what was read stays, and the next call goes on from there.
     """
     store, step = (st.blocks, 1) if name == "blocks" else (st.sblocks, cycle)
     want = [h for h in range(tip, tip - step * (depth + (step == 1)), -step) if h > 0]
@@ -480,6 +514,9 @@ def read_sheet(rpc, st, name, tip, depth, cycle, told):
         b = store.get(h)
         stale = b is None or (step == 1 and child and child[5]["prev"] != b[4]) or (b[5]["lock"] == "no" and i < 6)
         if stale:
+            if not wanted():
+                st.block_note = ""
+                return False
             store[h] = b = read_block(rpc, h) if step == 1 else read_superblock(rpc, h)
         child = b
         if stale and i % 12 == 11:
@@ -491,6 +528,7 @@ def read_sheet(rpc, st, name, tip, depth, cycle, told):
     st.block_note = ""
     block_items(st, name, want)
     told()
+    return True
 
 
 def block_items(st, name, want):
@@ -622,6 +660,8 @@ class State:
         self.blocks = {}      # height -> a line of the block list, see read_block()
         self.sblocks = {}     # the same for the superblocks, see read_superblock()
         self.sheet_items = {"blocks": [], "superblocks": []}       # their lines, newest first
+        self.txs = {}         # block hash -> what read_txs() found in it, for the blocks opened lately
+        self.btop, self.bpage, self.brows = 0, 1, 0      # the opened block: first line shown, lines per page, lines in all
         self.block_note = ""  # what is still being read, or why it can't be
         self.scroll = {n: 0 for n in VIEWS}       # first item shown of each list (0 = the newest)
         self.anchor = {n: None for n in VIEWS}    # the item at the top of a scrolled list: it stays there when newer ones come
@@ -1962,7 +2002,16 @@ def move_vote(st, key, step=0):
 
 
 def vote_detail_key(st, k, now):
-    """Keys in the details of a vote: up and down go to the next one, Enter, Esc or a click go back."""
+    """Keys in the details of a vote or block: up and down go to the next one, Enter, Esc or a click go back.
+    A block scrolls with the wheel, PgUp, PgDn, Home and End: its transactions can be many."""
+    if sheet(st) != "votes":
+        step = {"pgup": -st.bpage, "pgdn": st.bpage, "home": -st.brows, "end": st.brows}.get(k)
+        if k[0] == "wheel":
+            step = WHEEL_STEP * k[2]
+        if step is not None:
+            was, st.btop = st.btop, max(0, min(st.btop + step, st.brows - st.bpage))
+            return st.btop != was
+        st.btop = 0                                      # another block, or back
     if isinstance(k, tuple) and k[0] == "wheel":
         return move_vote(st, None, k[2])
     if isinstance(k, tuple):
@@ -2540,7 +2589,9 @@ def key_help(st, args):
     if st.typing:
         return [("Enter", "keep the filter"), ("Esc", "clear it"), ("Backspace", "delete"), ("Ctrl-U", "empty"), ("↑/↓", "select")]
     if st.vdetail:
-        out = [("↑/↓", "other votes" if sheet(st) == "votes" else "other blocks")] + back + move + ends + lists
+        out = [("↑/↓", "other votes")] + back + move + ends + lists
+        if sheet(st) != "votes":
+            out = [("↑/↓", "other blocks"), ("PgUp/PgDn", "scroll")] + back + [("Home/End", "top/bottom")] + lists
     elif st.expand in SHEETS:
         noun, letter = ("vote", "v") if st.expand == "votes" else ("block", "b" if st.expand == "blocks" else "B")
         others = [x for x in lists if x[0] != letter]
@@ -2907,7 +2958,7 @@ def block_sums(name, items, room):
 
 
 def block_details(st, snap, args, paint, W, room):
-    """The selected block in full: exactly `room` lines."""
+    """The selected block in full, with its payouts and transactions: exactly `room` lines, the title stays while the rest scrolls."""
     off, items = args.utc_offset, votes_shown(st)
     pos = next((i for i, b in enumerate(items) if b[4] == st.vsel), None)
     b = items[pos] if pos is not None else st.vitem
@@ -2927,16 +2978,42 @@ def block_details(st, snap, args, paint, W, room):
         out.append(row("budget", "%s DASH, paid %s (%.1f%%), unused %s" % (num(d["budget"], 2), num(d["paid"], 2), d["used"], num(d["unused"], 2))))
     names = {}
     for r in snap["rows"]:
-        names.setdefault((r["addr"], round(r["amount"], 8)), []).append((r["name"], any(h == b[1] for h, _ in r["past"])))
-    out += ["", paint("  COINBASE PAYS %d OUTPUTS" % len(outs), "b")]
-    left = room - len(out)
-    for i, (a, v) in enumerate(outs):
-        if i == left - 1 and len(outs) > left:
-            out.append(paint("  %d more, a taller window shows them" % (len(outs) - i), "dim"))
-            break
-        known = [n for n, due in names.get((a, round(v, 8)), []) if due]
-        out.append("  %16s  %-36s %s" % (num(v, 8), a or "no address (Platform credit pool)", " or ".join(known) if big else ""))
-    return (out + [""] * room)[:room]
+        if any(h == b[1] for h, _ in r["past"]):
+            names.setdefault((r["addr"], round(r["amount"], 8)), []).append(r["name"])
+    txs, payees, protx = st.txs.get(b[4]) or (None, set(), "")
+    out += ["", paint("  PAYOUTS: THE COINBASE HAS %d OUTPUTS" % len(outs), "b")]
+    for a, v in outs:
+        sat = int(round(v * 1e8))
+        if big and sat and sat % 1000000 == 0 and d["count"] >= 0:
+            who = "proposal " + (" or ".join(names.get((a, round(v, 8)), [])) or "that is no longer listed")
+        elif not a:
+            who = "Platform credit pool"
+        elif (a, sat) in payees:
+            who = "masternode " + (protx if W >= 132 else protx[:12] + "…")
+        else:
+            who = "miner" if payees else ""
+        out.append("  %16s  %-35s %s" % (num(v, 8), a or "-", who))
+    out.append("")
+    if txs is None:
+        out.append(paint("  TRANSACTIONS", "b") + "  asking the node…" if not st.block_note.startswith("can't") else "  " + st.block_note)
+    else:
+        kinds = {}
+        for x in txs:
+            kinds[x[1]] = kinds.get(x[1], 0) + 1
+        what = " · ".join("%d %s" % (n, k) for k, n in sorted(kinds.items(), key=lambda x: (-x[1], x[0])))
+        out.append(paint("  %d TRANSACTIONS" % len(txs), "b") + "  " + what)
+        chars = 64 if W >= 150 else 16 if W >= 100 else 8
+        out.append(paint("  %4s  %s  %-19s  %7s  %4s  %4s  %16s  %10s  %s" % ("#", "txid".ljust(chars + (chars < 64)), "kind", "bytes", "in", "out", "DASH out", "fee", "InstantSend" if W >= 160 else "IS lock"), "b"))
+        for i, (txid, kind, size, n_in, n_out, total, fee, locked) in enumerate(txs):
+            out.append("  %4d  %s  %-19s  %7d  %4d  %4d  %16s  %10.8f  %s" % (i + 1, txid if chars == 64 else txid[:chars] + "…", kind, size, n_in, n_out, num(total, 8), fee,
+                                                                            "yes" if locked else "-"))
+    head, body = out[:1], out[1:]
+    st.bpage, st.brows = max(1, room - 1), len(body)
+    st.btop = max(0, min(st.btop, len(body) - st.bpage))
+    below = len(body) - st.btop - st.bpage
+    more = " · ".join(x for x in ("▲ %d lines" % st.btop if st.btop else "", "▼ %d lines" % below if below > 0 else "") if x)
+    head[0] += "   " + paint(more, "cyan") if more else ""
+    return (head + body[st.btop:st.btop + st.bpage] + [""] * room)[:room]
 
 
 def list_box(st, snap, args, paint, W, name, n, base, full=False):
@@ -3541,15 +3618,36 @@ def main():
             if done.get(name, (0, 0))[0] == tip and not (unlocked and time.time() - done[name][1] > 10):
                 continue
             try:
-                read_sheet(ask, st, name, tip, args.blocks if name == "blocks" else SUPERBLOCKS, last["cycle"], told)
-                done[name] = (tip, time.time())
+                if read_sheet(ask, st, name, tip, args.blocks if name == "blocks" else SUPERBLOCKS, last["cycle"], told, lambda: st.expand == name):
+                    done[name] = (tip, time.time())
             except (RuntimeError, OSError, KeyError, IndexError, TypeError, ValueError) as e:
                 st.block_note = "can't read the blocks: " + one_line(e)[:80]
                 told()
                 time.sleep(10)
 
+    def read_opened():
+        """Read the transactions of the block that is open, apart from the lists: those can take a while."""
+        ask, failed = Rpc(args.cli), (None, 0.0)
+        while True:
+            time.sleep(0.2)
+            key = st.vsel if st.vdetail and st.expand in ("blocks", "superblocks") else None
+            if not key or key in st.txs or (failed[0] == key and time.time() - failed[1] < 10):
+                continue
+            try:
+                found = read_txs(ask, key)
+            except (RuntimeError, OSError, KeyError, IndexError, TypeError, ValueError):
+                failed = (key, time.time())
+                continue
+            with lock:
+                while len(st.txs) >= 50:
+                    del st.txs[next(iter(st.txs))]
+                st.txs[key] = found
+            keyed.set()
+            wake.set()
+
     if st.keys:
         threading.Thread(target=read_blocks, daemon=True).start()
+        threading.Thread(target=read_opened, daemon=True).start()
     threading.Thread(target=ask_node, daemon=True).start()
     wake.set()
     try:
