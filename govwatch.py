@@ -35,7 +35,7 @@ Keys
   c / v               open the changes seen this session / the latest votes on the whole screen
   b / B               the recent blocks / the superblocks on the whole screen, with the same keys
                       to sort and filter; numbers and dates also take > and < (gap>10 used<90)
-  Left / Right        the proposal table and the lists on the whole screen: choose a column (h / l too)
+  Left / Right        the proposal table and the lists on the whole screen: choose a column
   s / r               there: sort by the chosen column, again: reverse the order; without a chosen
                       one s takes the next column (a click on a column title sorts as well)
   =                   there: only the rows with the value under the cursor in the chosen column
@@ -48,7 +48,8 @@ Keys
                       crosses the threshold or changes its place in the budget or the triggers, and
                       7 days, 3 days, 24, 6 and 1 hours before the cutoff (--no-bell: no sound)
   f                   fire a show
-  The lines at the bottom always show the keys that work on the current screen.
+  h                   hide the lines at the bottom with the keys that work on the current screen, and
+                      show them again (--hide-keys: start without them)
   Mouse               a click selects a proposal, a double click opens it, a click in the
                       details goes back, the wheel moves the selection; over the changes or the
                       latest votes the wheel scrolls that list and a click on its title opens it,
@@ -165,6 +166,7 @@ def parse_args():
     ap.add_argument("--frames", action="store_true", help="for a video feed: plain frames, each ended by a form feed")
     ap.add_argument("--no-mouse", action="store_true", help="leave the mouse to the terminal (plain text selection)")
     ap.add_argument("--no-anim", action="store_true", help="no new-block animation or fireworks")
+    ap.add_argument("--hide-keys", action="store_true", help="start without the lines that show the keys; h brings them back")
     ap.add_argument("--no-bell", action="store_true", help="alerts without the sound of the terminal")
     ap.add_argument("--demo-alert", action="store_true", help="raise a test alert at start, to hear the sound")
     ap.add_argument("--demo-anim", dest="demo_fx", action="store_const", const="sizes",
@@ -356,6 +358,27 @@ class Paint:
 KNOWN_TAGS = (("七彩神仙鱼", "F2Pool"), ("\U0001F41F", "F2Pool"))   # F2Pool signs in Chinese ("discus fish") and with a fish
 
 
+SLASHED = re.compile(r"/[A-Za-z][\w.+-]{3,}/")         # /Pool/
+SHORT_TAGS = ("OSMA",)       # too short to tell from random bytes by the rules below
+
+
+def ascii_tag(w):
+    """The tag in a run of ASCII text, without the random bytes that happen to be letters beside it; "" when it has none."""
+    m = SLASHED.search(w)
+    if m:
+        w = w[m.start():]
+        end = w.rfind("/") + 1
+        return w[:end] + (re.match(r"(-\w+)?", w[end:]).group())        # /Mining-Dutch/-PPS
+    w = w[max(0, w.find("Mined by ")):]
+    core = w.replace(" ", "")
+    letters = sum(c.isalpha() for c in core)
+    if "/" in w or " " in w:                                     # tag-like: Mined by X
+        ok = len(core) >= 4 and letters >= 3 and letters * 3 >= len(core)
+    else:                                                         # a bare word such as cyberpool.io
+        ok = len(core) >= 8 and re.fullmatch(r"[A-Za-z0-9._-]+", core) and letters * 2 >= len(core)
+    return w if ok else ""
+
+
 def coinbase_tag(script_hex):
     """Readable text in a coinbase script, UTF-8 aware: pool tags such as /ViaBTC/ or 七彩神仙鱼 (F2Pool)."""
     try:
@@ -374,14 +397,8 @@ def coinbase_tag(script_hex):
         core = w.replace(" ", "")
         if not core:
             continue
-        letters = sum(c.isalpha() for c in core)
         if all(ord(c) < 128 for c in core):
-            if "/" in w or " " in w:                                     # tag-like: /Pool/, Mined by X
-                ok = len(core) >= 4 and letters >= 3 and letters * 3 >= len(core)
-            else:                                                         # a bare word such as cyberpool.io
-                ok = len(core) >= 8 and re.fullmatch(r"[A-Za-z0-9._-]+", core) and letters * 2 >= len(core)
-            if ok:
-                words.append(w)
+            words.append(ascii_tag(w))
         elif len(core) == 1 and ord(core) >= 0x1F000:
             emoji = core                                                  # a lone emoji signature
         else:                                                             # a word in another script, e.g. 七彩神仙鱼
@@ -390,7 +407,15 @@ def coinbase_tag(script_hex):
             if (len(wide) >= 3 and len(scripts) == 1
                     and all(c.isalpha() or c in "/-_.:" or ord(c) >= 0x1F000 for c in core)):
                 words.append(w)
+            else:                                                         # random bytes beside a tag can make up a letter: look between them
+                words += [m.group() + re.match(r"(-\w+)?", w[m.end():]).group() for m in [SLASHED.search(w)] if m] or \
+                         [m.group() for m in [re.search(r"Mined by \w+", w)] if m]
+    words = [w for w in words if w]
+    if any(SLASHED.search(w) for w in words):
+        words = [w for w in words if len(w) > 5]                          # "/IRf" beside a real tag is chance
     tag = " ".join(words)
+    tag = next((x for x in SHORT_TAGS if tag.startswith(x) or not tag and x in text), tag)
+    tag = tag or next((sig for sig, _ in KNOWN_TAGS if len(sig) > 1 and sig in text), "")
     for sig, name in KNOWN_TAGS:
         if sig in tag or sig == emoji:
             tag = (name + " " + tag).strip() if name not in tag else tag
@@ -430,7 +455,8 @@ def block_miner(rpc, st, height):
     return tag
 
 
-POOLS = (("c2pool", "c2pool"), ("p2pool", "P2Pool"), ("viabtc", "ViaBTC"), ("antpool", "AntPool"), ("f2pool", "F2Pool"))
+POOLS = (("c2pool", "c2pool"), ("p2pool", "P2Pool"), ("viabtc", "ViaBTC"), ("antpool", "AntPool"), ("f2pool", "F2Pool"),
+         ("mining-dutch", "Mining-Dutch"), ("cyberpool", "CyberPool"), ("osma", "OSMA"))
 
 
 def pool_of(tag):
@@ -439,7 +465,10 @@ def pool_of(tag):
     known = next((name for part, name in POOLS if part in low), None)
     if known:
         return known
-    if low.startswith("untagged") or not tag.strip():
+    if low.startswith("untagged, pays "):                # no text at all: the address tells these miners apart
+        a = tag[15:]
+        return a[:6] + "…" + a[-4:] if len(a) > 12 else a
+    if not tag.strip():
         return "untagged"
     m = re.search(r"/([^/]+)/", tag)
     return (m.group(1) if m else tag).strip() or "untagged"
@@ -686,6 +715,7 @@ class State:
         self.txs = {}         # block hash -> what read_txs() found in it, for the blocks opened lately
         self.btop, self.bpage, self.brows = 0, 1, 0      # the opened block: first line shown, lines per page, lines in all
         self.block_note = ""  # what is still being read, or why it can't be
+        self.bare = False     # the lines with the keys are hidden
         self.alerts = []      # (time, text, colour) until the a key clears them
         self.ring = False     # an alert that has not sounded yet
         self.watch = None     # the --highlight proposal at the last poll: (absY, threshold, status)
@@ -1808,7 +1838,7 @@ KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"
            b"c": "changes", b"C": "changes", b"v": "votes", b"V": "votes",
            b"b": "blocks", b"B": "superblocks",
            b"s": "sort", b"S": "sort", b"r": "reverse", b"R": "reverse", b"/": "filter",
-           b"a": "seen", b"A": "seen", b"p": "voters", b"P": "voters", b"n": "silent", b"N": "silent", b"h": "left", b"l": "right", b"=": "only"}
+           b"a": "seen", b"A": "seen", b"p": "voters", b"P": "voters", b"n": "silent", b"N": "silent", b"h": "help", b"H": "help", b"?": "help", b"=": "only"}
 ESC_SEQ = re.compile(rb"\x1b(\[[<0-9;]*[@-~]|O[@-~])")
 MOUSE = re.compile(rb"\[<(\d+);(\d+);(\d+)M")          # a button press in the SGR form: button; column; row
 
@@ -2183,6 +2213,9 @@ def handle_key(st, rows, k, now):
     if k == "seen":
         had, st.alerts = bool(st.alerts), []
         return had
+    if k == "help":
+        st.bare = not st.bare
+        return True
     rows = table_rows(st, rows)
     if st.who:
         if k not in VIEWS:
@@ -2718,14 +2751,38 @@ def details(st, snap, r, args, paint, W, room, base):
 
 
 def footer(st, snap, args, paint, W):
-    return clip_ansi((paint(st.note, "yellow", "b") + paint(" · ", "dim") if st.note else "") + paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
+    hint = ""
+    if st.bare and st.keys and not getattr(args, "frames", False):
+        keys = (("Enter", "keeps the filter"), ("Esc", "clears it")) if st.typing else (("h", "shows the keys"),)
+        hint = "   ".join(paint(k, "b", "cyan") + " " + what for k, what in keys) + paint(" · ", "dim")
+    return clip_ansi(hint + (paint(st.note, "yellow", "b") + paint(" · ", "dim") if st.note else "") + paint("updated %s · %s · refresh %d s · 1h/6h scan every %d s · read-only%s"
                            % (hms(snap["now"], args.utc_offset), zmq_status(st), args.interval, args.tempo_every,
                               "" if getattr(args, "frames", False) else "" if st.keys else " · Ctrl-C quits"), "dim"), W - 1)
+
+
+OURS = re.compile(r"\S*c2pool\S*(?: \d+%)?", re.I)
+
+
+def purple(line, code):
+    """The line with every word about c2pool in one colour; a cell with a background (the selected row) keeps its own."""
+    cells = cells_of(line)
+    text, at = "", []                                    # a wide character has a second, empty cell
+    for i, (ch, _) in enumerate(cells):
+        text += ch
+        at += [i] * len(ch)
+    for m in OURS.finditer(text):
+        for i in at[m.start():m.end()]:
+            own = cells[i][1] or ""
+            if "48;5" not in own and "7" not in own.split(";"):
+                cells[i] = (cells[i][0], code)
+    return line_of(cells)
 
 
 def finish(st, snap, args, paint, out, W, H):
     """Fit the lines to the screen, add the footer and play the running animation over them."""
     out = [clip_ansi(l, W - 1) for l in out[:max(1, H - 1)]]
+    if paint.on:
+        out = [purple(l, EPIC["name"] if st.fx_256 else "35;1") if "c2pool" in l.lower() else l for l in out]
     out.append(footer(st, snap, args, paint, W))
     if st.anim is not None and st.fx_kinds:
         if st.fx_plan is None:
@@ -2797,8 +2854,10 @@ def key_bar(st, args, paint, W, H):
     """The lines at the bottom with every key that works now. What has no room is left out from the end, never q."""
     if not st.keys or getattr(args, "frames", False):            # viewers of a stream can't press a key
         return []
+    if st.bare:                                                  # the footer says how to get them back
+        return []
     items, most = key_help(st, args), max(1, min(3, H // 12))
-    last = [] if st.typing else [("q", "quit")]                  # a typed q goes into the filter
+    last = [] if st.typing else [("h", "hide the keys"), ("q", "quit")]      # typed, they go into the filter
     while True:
         lines, at = [""], 0
         for key, what in items + last:
@@ -2881,6 +2940,7 @@ def page(st, snap, args, paint, err, W, H):
     if st.alerts and st.keys and not getattr(args, "frames", False):       # viewers of a stream can't clear it
         when, text, colour = st.alerts[-1]
         head, more = "⚠ %s " % hm(when, off), "   +%d earlier" % (len(st.alerts) - 1) if len(st.alerts) > 1 else ""
+        more += "   a clears" if st.bare else ""
         out.append(paint(head + trunc(text, max(8, W - 1 - width(head) - len(more))) + more, colour, "b"))
     if H >= 30 and W >= 100:
         out.extend(panel(st, snap, args, paint, W, lw, ls, bt, off))
@@ -3112,11 +3172,12 @@ def list_line(st, snap, args, paint, name, item, full, W):
 
 
 def block_line(st, b, name, off, paint, ours):
-    """One line of the blocks or superblocks."""
+    """One line of the blocks or superblocks; one mined by c2pool is purple as a whole."""
+    if b[2] == "c2pool" and ours:
+        return paint(plain(block_line(st, b, name, off, paint, None)), *ours)
     d = b[5]
     t = time.gmtime(b[0] + off * 3600)
     pool = b[2][:14].ljust(14)
-    pool = paint(pool, *ours) if b[2] == "c2pool" else pool
     if name == "blocks":
         gap = "%s%dm%02ds" % ("-" if d["gap"] < 0 else "", abs(d["gap"]) // 60, abs(d["gap"]) % 60)
         gap = gap.rjust(7)
@@ -3510,6 +3571,7 @@ def main():
     st.fx_256 = sys.stdout.isatty() and not args.frames
     st.ascii_tags = args.frames
     st.keys = tty and sys.stdin.isatty()
+    st.bare = args.hide_keys
     wake, keyed, resized, cue = (threading.Event() for _ in range(4))
     cues, votes_due, added = set(), [False], [0]
     try:

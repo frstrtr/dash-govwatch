@@ -93,7 +93,8 @@ the big digits.
 
 ## Keys
 
-The lines at the bottom of the screen always show the keys that work right now; they change with the view.
+The lines at the bottom of the screen show the keys that work right now; they change with the view.
+`h` hides them, so the view gets the whole screen, and shows them again; `--hide-keys` starts without them.
 
 | Key | What it does |
 |---|---|
@@ -107,11 +108,12 @@ The lines at the bottom of the screen always show the keys that work right now; 
 | `Tab` (`Shift-Tab` back) | move the keys to the changes seen this session, then to the latest votes, then back to the table; in the changes `↑` / `↓`, `PgUp` / `PgDn` and `Home` / `End` scroll and `Enter` or `Space` opens the list on the whole screen; in the latest votes they move a cursor and `Enter` opens the vote under it in full (see [Vote details](#vote-details)); `Esc` goes back |
 | `c` / `v` | open the changes seen this session / the latest votes on the whole screen; the same key again returns (`Tab` there goes through the four lists) |
 | `b` / `B` | the recent blocks / the superblocks on the whole screen (see [Blocks and superblocks](#blocks-and-superblocks)) |
-| `←` / `→` (`h` / `l`) | in the proposal table and in the votes and blocks on the whole screen: choose a column |
+| `←` / `→` | in the proposal table and in the votes and blocks on the whole screen: choose a column |
 | `s` / `r` | there: sort by the chosen column (again: reverse) / reverse the order; without a chosen column `s` takes the next one; a click on a column title sorts as well |
 | `=` | there: only the rows with the value under the cursor in the chosen column; the same again takes it back |
 | `/` | there: type a filter (see [Sort and filter](#sort-and-filter) and [the proposals](#sort-and-filter-the-proposals)) |
 | `a` | clear the alerts (see [Alerts](#alerts)) |
+| `h` (`?`) | hide or show the lines with the keys |
 | `f` | fire a show; `Esc` ends a running one |
 | `q` (or `Ctrl-C`) | quit; `Ctrl-Z` puts the view aside and `fg` brings it back |
 | mouse | a click selects a proposal, a double click opens it, a click in the details goes back to the list, the wheel moves the selection; over the changes or the latest votes the wheel scrolls that list, a click on its title opens it on the whole screen and a click there goes back, a click on a vote selects it and a double click opens it |
@@ -250,7 +252,9 @@ pages of the voters go through the rows in the order shown. `Esc` clears the fil
 `b` lists the recent blocks: height, time, gap to the block before, pool, transactions, size, fees,
 ChainLock and the text in the coinbase. `B` lists the last 36 superblocks: how many payments, the
 DASH paid, the budget, the share used and what was left, and the pool that mined them. The line under
-the title sums up what is listed: the share of each pool, the usual gap, or the money paid.
+the title sums up what is listed: the share of each pool, the usual gap, or the money paid. Blocks
+mined by c2pool are purple, and so is its name in every view. A miner that leaves no text in the
+coinbase goes by the start and end of its payout address.
 
 ![The last superblocks](docs/screenshot-superblocks.png)
 
