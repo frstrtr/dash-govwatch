@@ -32,6 +32,8 @@ Keys
                       cursor and Enter opens that vote in full (Up / Down: the next
                       vote, Enter again: back); Esc goes back
   c / v               open the changes seen this session / the latest votes on the whole screen
+  b / B               the recent blocks / the superblocks on the whole screen, with the same keys
+                      to sort and filter; numbers and dates also take > and < (gap>10 used<90)
   Left / Right        votes on the whole screen: choose a column (h / l too)
   s / r               there: sort by the chosen column, again: reverse the order; without a chosen
                       one s takes the next column (a click on a column title sorts as well)
@@ -122,6 +124,9 @@ TREND_H = 48          # hours of history in the trend column
 TREND_N = 12          # points in the trend column
 DOUBLE_S = 0.45       # two clicks on a row within this time are a double click
 LISTS = ("changes", "votes")      # the two lists under the table that scroll and open on the whole screen
+VIEWS = LISTS + ("blocks", "superblocks")      # and those that only have the whole screen
+SHEETS = ("votes", "blocks", "superblocks")    # those with columns to sort and filter by
+SUPERBLOCKS = 36      # past superblocks in their list: about three years
 WHEEL_STEP = 3        # list lines a wheel notch scrolls
 NODE_INFO_S = 600     # masternode list json (types, payments, PoSe score) is read again after this many seconds
 ACTIVE_DAYS = 45      # a node that voted on anything in this time is likely to vote again
@@ -140,6 +145,8 @@ def parse_args():
                     help="hours added to UTC for a local clock (default 0 = UTC only; keep 0 for screenshots and streams)")
     ap.add_argument("--cli", default="dash-cli", help="dash-cli command, e.g. \"dash-cli -datadir=/data\"")
     ap.add_argument("--rows", type=int, default=0, help="max proposal rows (default: fit the terminal)")
+    ap.add_argument("--blocks", type=int, default=576, metavar="N",
+                    help="blocks in the list of recent blocks (default 576, about a day); read when the list is opened")
     ap.add_argument("--new-days", type=float, default=7.0, metavar="D",
                     help="mark proposals submitted in the last D days with NEW (default 7, 0 = no marks)")
     ap.add_argument("--csv", default="", help="append every refresh to this CSV file")
@@ -172,6 +179,8 @@ def parse_args():
             ap.error("--%s needs at least 1 second" % name.replace("_", "-"))
     if args.record and args.history == "off":
         ap.error("--record needs a history file")
+    if not 1 <= args.blocks <= 20000:
+        ap.error("--blocks needs a number from 1 to 20000")
     if args.rows < 0:
         ap.error("--rows can't be negative")
     if not 0 <= args.new_days < float("inf"):
@@ -194,8 +203,8 @@ class Rpc:
         self.since = time.time()
         if self.lock:
             self.lock.release()
-        try:
-            r = subprocess.run(self.cmd + args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+        try:        # no stdin: ssh in --cli would take key presses from the terminal
+            r = subprocess.run(self.cmd + args, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
         except subprocess.TimeoutExpired:
             raise RuntimeError("%s: no answer in 90 s" % " ".join(args)) from None
         finally:
@@ -414,6 +423,87 @@ def block_miner(rpc, st, height):
     return tag
 
 
+POOLS = (("c2pool", "c2pool"), ("p2pool", "P2Pool"), ("viabtc", "ViaBTC"), ("antpool", "AntPool"), ("f2pool", "F2Pool"))
+
+
+def pool_of(tag):
+    """The pool named in a coinbase text; many carry the name of the worker as well."""
+    low = tag.lower()
+    known = next((name for part, name in POOLS if part in low), None)
+    if known:
+        return known
+    if low.startswith("untagged") or not tag.strip():
+        return "untagged"
+    m = re.search(r"/([^/]+)/", tag)
+    return (m.group(1) if m else tag).strip() or "untagged"
+
+
+def read_block(rpc, height):
+    """A block for the list: (time, height, pool, "", hash, the rest); the gap to the block before comes in block_items()."""
+    bh = rpc("getblockhash", height)
+    b = rpc("getblock", bh, 1)
+    tx = rpc("getrawtransaction", b["tx"][0], 1, bh)
+    fees = rpc("getblockstats", height)                 # no list of fields: its quotes would not survive a --cli over ssh
+    outs = []
+    for o in tx["vout"]:
+        spk = o.get("scriptPubKey", {})
+        outs.append((clean(spk.get("address") or (spk.get("addresses") or [""])[0]), float(o["value"])))
+    tag = clean(coinbase_tag(tx["vin"][0].get("coinbase", "")))
+    if not tag:
+        tag = "untagged, pays %s" % next((a for a, v in outs if a and v > 0), "nobody")
+    return (int(b["time"]), height, pool_of(tag), "", clean(b["hash"]),
+            dict(miner=tag, txs=int(b["nTx"]), size=int(b["size"]), fees=int(fees["totalfee"]) / 1e8, subsidy=int(fees["subsidy"]) / 1e8, gap=0,
+                 lock="yes" if b.get("chainlock") else "no", prev=clean(b.get("previousblockhash", "")), difficulty=float(b["difficulty"]), outs=outs))
+
+
+def read_superblock(rpc, height):
+    """The same with the money: what the coinbase pays above the block reward and the fees went to proposals."""
+    b = read_block(rpc, height)
+    d, budget = b[5], float(rpc("getsuperblockbudget", height))
+    sat = [int(round(v * 1e8)) for _, v in d["outs"]]
+    paid = sum(sat) - int(round((d["subsidy"] + d["fees"]) * 1e8))
+    part = [x for x in sat if x and x % 1000000 == 0]            # proposals ask for whole hundredths, rewards hardly ever are
+    count = len(part) if sum(part) == paid else -1               # -1: can't tell which outputs they are
+    d.update(paid=paid / 1e8, budget=budget, count=count, used=100.0 * paid / 1e8 / budget if budget else 0.0, unused=budget - paid / 1e8)
+    return b
+
+
+def read_sheet(rpc, st, name, tip, depth, cycle, told):
+    """Read what is missing of the blocks or superblocks, newest first; `told` is called now and then to show them.
+
+    A block whose child names another parent was replaced: it is read again.
+    """
+    store, step = (st.blocks, 1) if name == "blocks" else (st.sblocks, cycle)
+    want = [h for h in range(tip, tip - step * (depth + (step == 1)), -step) if h > 0]
+    child = None
+    for i, h in enumerate(want):
+        b = store.get(h)
+        stale = b is None or (step == 1 and child and child[5]["prev"] != b[4]) or (b[5]["lock"] == "no" and i < 6)
+        if stale:
+            store[h] = b = read_block(rpc, h) if step == 1 else read_superblock(rpc, h)
+        child = b
+        if stale and i % 12 == 11:
+            st.block_note = "reading %d of %d" % (i + 1, len(want))
+            block_items(st, name, want)
+            told()
+    for h in [h for h in store if h not in set(want)]:
+        del store[h]
+    st.block_note = ""
+    block_items(st, name, want)
+    told()
+
+
+def block_items(st, name, want):
+    """Put the lines of a block list together; a block needs the one before it for the gap."""
+    store, out = st.blocks if name == "blocks" else st.sblocks, []
+    for h in want:
+        b = store.get(h)
+        if b is None or (name == "blocks" and h - 1 not in store):
+            continue
+        out.append(b[:5] + (dict(b[5], gap=b[0] - store[h - 1][0]),) if name == "blocks" else b)
+    st.sheet_items[name] = out
+
+
 def superblock_payouts(rpc, st, height):
     """What the coinbase of a mined superblock paid: {(address, amount): times}, cached. None when it can't be read."""
     if height not in st.payouts:
@@ -454,7 +544,24 @@ def payments(st, rows, r):
     return out
 
 
+def sheet(st):
+    """Which of the SHEETS the keys and the drawing are about."""
+    return st.expand if st.expand in SHEETS else "votes"
+
+
+def per_sheet(name):
+    """A State attribute that every one of the SHEETS has for itself."""
+    return property(lambda st: st.sheets[sheet(st)][name], lambda st, v: st.sheets[sheet(st)].__setitem__(name, v))
+
+
 class State:
+    vsel = per_sheet("vsel")            # key (vote hash, RETURN key, block hash) of the selected line
+    vitem = per_sheet("vitem")          # that line, kept for when it is replaced
+    vsort = per_sheet("vsort")          # the column a list on the whole screen is sorted by, and is its order reversed
+    vfilter = per_sheet("vfilter")      # the words a line must match
+    vcol = per_sheet("vcol")            # the column chosen with Left / Right
+    vcache = per_sheet("vcache")        # (what the last sorted and filtered list was made from, the list)
+
     def __init__(self):
         self.first = {}       # hash -> absY at start
         self.prev = None      # hash -> (yes, no, abstain, absY) at the previous refresh
@@ -511,13 +618,15 @@ class State:
         self.mn_type = {}     # collateral outpoint -> "evonode" or "masternode"
         self.focus = "table"  # where the arrow keys go: the table, or one of the LISTS under it
         self.expand = None    # one of the LISTS shown on the whole screen in place of the table
-        self.scroll = {n: 0 for n in LISTS}       # first item shown of each list (0 = the newest)
-        self.anchor = {n: None for n in LISTS}    # the item at the top of a scrolled list: it stays there when newer ones come
+        self.sheets = {n: dict(vsel=None, vitem=None, vsort=("time", False), vfilter="", vcol=None, vcache=None) for n in SHEETS}
+        self.blocks = {}      # height -> a line of the block list, see read_block()
+        self.sblocks = {}     # the same for the superblocks, see read_superblock()
+        self.sheet_items = {"blocks": [], "superblocks": []}       # their lines, newest first
+        self.block_note = ""  # what is still being read, or why it can't be
+        self.scroll = {n: 0 for n in VIEWS}       # first item shown of each list (0 = the newest)
+        self.anchor = {n: None for n in VIEWS}    # the item at the top of a scrolled list: it stays there when newer ones come
         self.boxes = {}       # list -> (title row, first item row, items shown, items in all) on the last frame
-        self.vsel = None      # vote hash (or RETURN key) of the selected line in the latest votes list
-        self.vitem = None     # that line, kept for when the vote is replaced
-        self.vdetail = False  # Enter opened the selected vote in full
-        self.vsort = ("time", False)  # on the whole screen: the column the votes are sorted by, and is its order reversed
+        self.vdetail = False  # Enter opened the selected vote or block in full
         self.who = None       # the page about the voters of the selected proposal: "votes" by address, or the "silent" ones
         self.who_from = False # was it opened from the details?
         self.wtop, self.wpage, self.wrows = 0, 1, 0      # its first line shown, lines per page, lines in all
@@ -528,10 +637,7 @@ class State:
         self.cuts = {}        # height of a past trigger cutoff -> its time
         self.vone = False     # the list under the table shows only the votes on the selected proposal
         self.vauto = None     # the filter that the whole screen got from that
-        self.vcol = None      # the column chosen with Left / Right
-        self.vfilter = ""     # and the words a vote must match
         self.typing = False   # the keys go into the filter
-        self.vcache = None    # (what the last sorted and filtered list was made from, the list)
         self.vhead = None     # screen row of the column titles drawn last
         self.utc_offset = 0.0
         self.vote_rows = {}   # screen row -> vote key in the latest votes list drawn last, for the mouse
@@ -1583,6 +1689,7 @@ KEY_SEQ = {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down", b"[5~": "pgup
 KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"F": "fire",
            b"\r": "open", b"\n": "open", b" ": "space", b"q": "quit", b"Q": "quit", b"\t": "tab",
            b"c": "changes", b"C": "changes", b"v": "votes", b"V": "votes",
+           b"b": "blocks", b"B": "superblocks",
            b"s": "sort", b"S": "sort", b"r": "reverse", b"R": "reverse", b"/": "filter",
            b"p": "voters", b"P": "voters", b"n": "silent", b"N": "silent", b"h": "left", b"l": "right", b"=": "only"}
 ESC_SEQ = re.compile(rb"\x1b(\[[<0-9;]*[@-~]|O[@-~])")
@@ -1691,8 +1798,8 @@ def scroll_list(st, name, key, page=None):
 
 
 def vote_keys(st):
-    """The latest votes list has the keys: it has the focus or the whole screen."""
-    return not st.detail and (st.expand == "votes" or (st.expand is None and st.focus == "votes"))
+    """The latest votes list has the focus, or one of the SHEETS the whole screen."""
+    return not st.detail and (st.expand in SHEETS or (st.expand is None and st.focus == "votes"))
 
 
 # the columns of the votes on the whole screen: name, screen column, what to sort by, does it start with the greatest
@@ -1701,18 +1808,45 @@ VOTE_COLS = (("time", 3, lambda st, v: v[0], True),
              ("type", 31, lambda st, v: v[3], True),
              ("voter", 46, lambda st, v: v[5], False),
              ("proposal", 64, lambda st, v: (not v[1], st.names.get(v[1], v[1]).lower(), v[1]), False))
+# the same for the blocks and the superblocks; their lines are dicts of what col_values() shows
+BLOCK_COLS = (("height", 3, lambda st, b: b[1], True), ("time", 13, lambda st, b: b[0], True), ("gap", 30, lambda st, b: b[5]["gap"], True),
+              ("pool", 40, lambda st, b: b[2].lower(), False), ("txs", 56, lambda st, b: b[5]["txs"], True),
+              ("size", 64, lambda st, b: b[5]["size"], True), ("fees", 75, lambda st, b: b[5]["fees"], True),
+              ("lock", 88, lambda st, b: b[5]["lock"], False), ("miner", 96, lambda st, b: b[5]["miner"].lower(), False))
+SUPER_COLS = (("height", 3, lambda st, b: b[1], True), ("time", 13, lambda st, b: b[0], True), ("count", 32, lambda st, b: b[5]["count"], True),
+              ("paid", 42, lambda st, b: b[5]["paid"], True), ("budget", 54, lambda st, b: b[5]["budget"], True),
+              ("used", 66, lambda st, b: b[5]["used"], True), ("unused", 74, lambda st, b: b[5]["unused"], True),
+              ("pool", 86, lambda st, b: b[2].lower(), False), ("miner", 102, lambda st, b: b[5]["miner"].lower(), False))
+
+
+def sheet_cols(st):
+    return {"blocks": BLOCK_COLS, "superblocks": SUPER_COLS}.get(sheet(st), VOTE_COLS)
+
+
 FILTER_WORDS = {"yes": (2, "yes"), "no": (2, "no"), "abstain": (2, "abstain"), "return": (2, "RETURN"),
                 "x4": (3, 4), "evo": (3, 4), "evonode": (3, 4), "x1": (3, 1), "mn": (3, 1), "masternode": (3, 1)}
 
 
-def col_word(word):
-    """'voter:0bbf' -> ("voter", ":", "0bbf"), 'vote=no' -> ("vote", "=", "no"); None for a word without a column."""
-    m = re.match("(%s)([:=])(.*)$" % "|".join(c[0] for c in VOTE_COLS), word)
+def col_word(st, word):
+    """'voter:0bbf' -> ("voter", ":", "0bbf"), 'gap>10' -> ("gap", ">", "10"); None for a word without a column."""
+    m = re.match("(%s)([:=<>])(.*)$" % "|".join(c[0] for c in sheet_cols(st)), word)
     return m.groups() if m else None
 
 
 def col_values(st, v, col):
-    """What a vote shows in a column, in lower case; the first one is what the key = filters by."""
+    """What a vote or a block shows in a column, in lower case; the first one is what the key = filters by."""
+    if sheet(st) != "votes":
+        d = v[5]
+        if col == "time":
+            t = time.gmtime(v[0] + st.utc_offset * 3600)
+            day = time.strftime("%Y-%m-%d", t)
+            return [day[5:], time.strftime("%m-%d %H:%M:%S", t)] if sheet(st) == "blocks" else [day, time.strftime("%Y-%m-%d %H:%M", t)]
+        if col in ("pool", "miner"):
+            text = (v[2] if col == "pool" else d["miner"]).lower()
+            return [text.replace(" ", "_"), text]
+        return [{"height": lambda: "%d" % v[1], "gap": lambda: "%d" % (d["gap"] // 60), "txs": lambda: "%d" % d["txs"],
+                 "size": lambda: "%.1f" % (d["size"] / 1000.0), "fees": lambda: "%.5f" % d["fees"], "lock": lambda: d["lock"],
+                 "count": lambda: "%d" % d["count"], "used": lambda: "%.0f" % d["used"]}.get(col, lambda: "%.2f" % d[col])()]
     if col == "time":
         t = time.gmtime(v[0] + st.utc_offset * 3600)
         return [time.strftime("%m-%d", t), time.strftime("%m-%d %H:%M", t)]
@@ -1730,22 +1864,34 @@ def col_values(st, v, col):
 def vote_match(st, v, words):
     """Every word fits the vote: yes, no, evonode... as a whole word, anything else as a part of its date, voter or proposal.
 
-    column:text looks for a part of that column only, column=text for the whole value.
+    column:text looks for a part of that column only, column=text for the whole value, column>text and column<text compare.
     """
     text = None
     for word in words:
-        own = col_word(word)
+        own = col_word(st, word)
+        if own and own[1] in "<>":
+            col, how, value = own
+            here = col_values(st, v, col)[0]
+            try:
+                here, value = float(here), float(value)
+            except ValueError:                           # not two numbers: a date, a name
+                pass
+            if value != "" and not (here > value if how == ">" else here < value):
+                return False
+            continue
         if own:
             col, how, value = own
             if value and not any(value == x if how == "=" else value in x for x in col_values(st, v, col)):
                 return False
             continue
-        if word in FILTER_WORDS:
+        if word in FILTER_WORDS and sheet(st) == "votes":
             field, value = FILTER_WORDS[word]
             if v[field] != value:
                 return False
             continue
-        if text is None:
+        if text is None and sheet(st) != "votes":
+            text = " ".join(x for c in ("height", "time", "pool", "miner") for x in col_values(st, v, c)) + " " + v[4]
+        elif text is None:
             text = " ".join((time.strftime("%m-%d %H:%M", time.gmtime(v[0] + st.utc_offset * 3600)), v[5], v[1], st.names.get(v[1], ""))).lower()
         if word not in text:
             return False
@@ -1754,26 +1900,27 @@ def vote_match(st, v, words):
 
 def votes_shown(st):
     """The latest votes: newest first under the table, on the whole screen also filtered and sorted as chosen there."""
-    if st.expand != "votes" and st.vone and st.highlight:         # only those on the selected proposal
+    if sheet(st) == "votes" and st.expand != "votes" and st.vone and st.highlight:         # only those on the selected proposal
         cache = st.vcache
         if cache is None or cache[0] is not st.recent or cache[1] != st.highlight:
             cache = st.vcache = (st.recent, st.highlight, [v for v in st.recent if v[1].startswith(st.highlight)])
         return cache[2]
-    if st.expand != "votes" or (st.vsort == ("time", False) and not st.vfilter.strip()):
-        return st.recent
-    recent, made_from = st.recent, (st.vsort, st.vfilter, len(st.names), st.utc_offset)
+    source = st.sheet_items.get(st.expand, st.recent)
+    if st.expand not in SHEETS or (st.vsort == ("time", False) and not st.vfilter.strip()):
+        return source
+    recent, made_from = source, (st.vsort, st.vfilter, len(st.names), st.utc_offset)
     cache = st.vcache
     if cache is None or cache[0] is not recent or cache[1] != made_from:
         words = st.vfilter.lower().split()
         items = [v for v in recent if vote_match(st, v, words)] if words else recent
-        _, _, by, down = next(c for c in VOTE_COLS if c[0] == st.vsort[0])
+        _, _, by, down = next(c for c in sheet_cols(st) if c[0] == st.vsort[0])
         cache = st.vcache = (recent, made_from, sorted(items, key=lambda v: by(st, v), reverse=down != st.vsort[1]))   # equal ones: newest first
     return cache[2]
 
 
 def first_vote(st):
     """Another sort or filter: start again from the top."""
-    st.scroll["votes"], st.anchor["votes"], st.vsel = 0, None, None
+    st.scroll[sheet(st)], st.anchor[sheet(st)], st.vsel = 0, None, None
     move_vote(st, None)
 
 
@@ -1782,7 +1929,7 @@ def type_filter(st, ch):
     old = st.vfilter
     if ch in (b"\r", b"\n"):
         st.typing = False
-        st.vfilter = " ".join(w for w in old.split() if w[-1] not in ":=" or not col_word(w.lower()))      # a column without a text
+        st.vfilter = " ".join(w for w in old.split() if w[-1] not in ":=<>" or not col_word(st, w.lower()))      # a column without a text
         return True
     if ch in (b"\x7f", b"\x08"):
         st.vfilter = old[:-1]
@@ -1801,10 +1948,10 @@ def move_vote(st, key, step=0):
     items = votes_shown(st)
     if not items:
         return False
-    n = st.boxes.get("votes", (0, 0, 1, 0))[2]
+    n = st.boxes.get(sheet(st), (0, 0, 1, 0))[2]
     cur = next((i for i, v in enumerate(items) if v[4] == st.vsel), None) if st.vsel else None
     if cur is None:                                  # nothing selected yet: the first line shown
-        new = min(st.scroll["votes"], len(items) - 1)
+        new = min(st.scroll[sheet(st)], len(items) - 1)
     elif key in ("home", "end"):
         new = 0 if key == "home" else len(items) - 1
     else:
@@ -1830,7 +1977,7 @@ def vote_detail_key(st, k, now):
         return True
     if k in ("up", "down", "pgup", "pgdn", "home", "end"):
         return move_vote(st, k)
-    if k in LISTS:
+    if k in VIEWS:
         st.vdetail = False
         st.expand = None if st.expand == k else k
         return True
@@ -1840,7 +1987,7 @@ def vote_detail_key(st, k, now):
 def handle_key(st, rows, k, now):
     """One key or mouse event. True when the screen has to change."""
     if st.who:
-        if k not in LISTS:
+        if k not in VIEWS:
             return who_key(st, rows, k, now)
         st.who = None
     elif k in ("voters", "silent"):
@@ -1851,24 +1998,28 @@ def handle_key(st, rows, k, now):
             k = "open"
         else:
             return switch_votes(st, rows)
-    hit = view_key(st, k) if was == "votes" and not st.vdetail else None
+    hit = view_key(st, k) if was in SHEETS and not st.vdetail else None
     if hit is None and k == "filter" and vote_keys(st) and not st.vdetail:      # from the list under the table
         st.expand, st.typing, hit = "votes", True, True
     if hit is None:
         hit = any_key(st, rows, k, now)
-    if st.expand != was and "votes" in (was, st.expand):
-        st.typing = st.typing and st.expand == "votes"
+    if st.expand != was:
+        st.typing = st.typing and st.expand in SHEETS
         st.vcol = None
-        differ = st.vone or st.vsort != ("time", False) or st.vfilter.strip() or st.vsel is None       # the two lists
-        if st.expand == "votes" and st.vone and not st.vfilter.strip():       # open what the list under the table shows
-            name = st.names.get(next((r["hash"] for r in rows if r["hash"].startswith(st.highlight or "-")), ""), "")
-            if name:
-                st.vauto = "proposal=" + (name if " " not in name else st.highlight)
-                st.vfilter = st.vauto + (" " if st.typing else "")
-        elif was == "votes" and st.vfilter.strip() == st.vauto:
-            st.vfilter = ""
-        if differ:
-            top_votes(st)
+        votes = st.sheets["votes"]
+        if "votes" in (was, st.expand):
+            differ = st.vone or votes["vsort"] != ("time", False) or votes["vfilter"].strip() or votes["vsel"] is None       # the two lists
+            if st.expand == "votes" and st.vone and not st.vfilter.strip():       # open what the list under the table shows
+                name = st.names.get(next((r["hash"] for r in rows if r["hash"].startswith(st.highlight or "-")), ""), "")
+                if name:
+                    st.vauto = "proposal=" + (name if " " not in name else st.highlight)
+                    st.vfilter = st.vauto + (" " if st.typing else "")
+            elif was == "votes" and votes["vfilter"].strip() == st.vauto:
+                votes["vfilter"] = ""
+            if differ:
+                top_votes(st)
+        if st.expand in SHEETS and st.vsel is None:
+            move_vote(st, None)
     elif st.vone and st.highlight != chosen and not st.expand:                # another proposal: its votes from the top
         top_votes(st)
     return hit
@@ -1908,8 +2059,8 @@ def who_key(st, rows, k, now):
 
 def top_votes(st):
     """Another list of votes: start from its top, with the cursor on the first line when the list has the keys."""
-    st.scroll["votes"], st.anchor["votes"], st.vsel = 0, None, None
-    if vote_keys(st):
+    st.scroll["votes"], st.anchor["votes"], st.sheets["votes"]["vsel"] = 0, None, None
+    if sheet(st) == "votes" and vote_keys(st):
         move_vote(st, None)
 
 
@@ -1927,7 +2078,7 @@ def switch_votes(st, rows):
 def other_words(st):
     """The words of the filter: (those for anything else, those for the chosen column)."""
     words = st.vfilter.split()
-    own = [w for w in words if (col_word(w.lower()) or ("",))[0] == st.vcol]
+    own = [w for w in words if (col_word(st, w.lower()) or ("",))[0] == st.vcol]
     return [w for w in words if w not in own], own
 
 
@@ -1946,7 +2097,7 @@ def only_value(st):
 
 def view_key(st, k):
     """Sort and filter keys of the votes on the whole screen. None when the key is for something else."""
-    names = [c[0] for c in VOTE_COLS]
+    names = [c[0] for c in sheet_cols(st)]
     if k in ("left", "right"):
         if st.typing:
             return False
@@ -1955,7 +2106,7 @@ def view_key(st, k):
     if k == "only":
         return only_value(st)
     if k[0] == "click" and k[1] == st.vhead or k == "sort" and st.vcol:
-        col = st.vcol if k == "sort" else next((c[0] for c in reversed(VOTE_COLS) if k[2] >= c[1] - 1), "time")
+        col = st.vcol if k == "sort" else next((c[0] for c in reversed(sheet_cols(st)) if k[2] >= c[1] - 1), names[0])
         st.vsort = (col, not st.vsort[1] if col == st.vsort[0] else False)
         st.vcol = st.vcol and col
     elif k == "sort":
@@ -1983,7 +2134,7 @@ def any_key(st, rows, k, now):
         return vote_detail_key(st, k, now)
     if isinstance(k, tuple) and k[0] == "wheel":
         name = st.expand or (None if st.detail else list_at(st, k[1]))
-        if name == "votes" and vote_keys(st):
+        if name in SHEETS and vote_keys(st):
             return move_vote(st, None, WHEEL_STEP * k[2])
         if name:
             return scroll_list(st, name, None, WHEEL_STEP * k[2])
@@ -1998,7 +2149,7 @@ def any_key(st, rows, k, now):
             if vk == h0 and now - t0 < DOUBLE_S:
                 st.vdetail = True
             st.vsel = vk
-            st.vitem = next((v for v in st.recent if v[4] == vk), st.vitem)
+            st.vitem = next((v for v in votes_shown(st) if v[4] == vk), st.vitem)
             return True
         if st.expand:                       # elsewhere a click goes back; not the second click of the one that opened it
             st.clicked = (None, now)
@@ -2014,17 +2165,17 @@ def any_key(st, rows, k, now):
                 st.focus = name
             return True
         return click(st, k[1], now)
-    if k in LISTS:
+    if k in VIEWS:
         st.detail, st.expand = False, (None if st.expand == k else k)
-        if st.expand == "votes" and st.vsel is None:
+        if st.expand in SHEETS and st.vsel is None:
             move_vote(st, None)                         # the cursor starts on the first line shown
         return True
     if k in ("tab", "backtab"):
         if st.detail:
             return False
         if st.expand:
-            st.expand = LISTS[1 - LISTS.index(st.expand)]
-            if st.expand == "votes" and st.vsel is None:
+            st.expand = VIEWS[(VIEWS.index(st.expand) + (1 if k == "tab" else -1)) % len(VIEWS)]
+            if st.expand in SHEETS and st.vsel is None:
                 move_vote(st, None)
             return True
         order = ["table"] + [n for n in LISTS if n in st.boxes]
@@ -2038,7 +2189,7 @@ def any_key(st, rows, k, now):
     name = st.expand or (st.focus if st.focus in LISTS and not st.detail else None)
     if name is None:
         return move_selection(st, rows, k)
-    if name == "votes" and k == "open":         # the selected vote in full
+    if name in SHEETS and k == "open":         # the selected vote in full
         if st.vsel is None:
             move_vote(st, None)
         if st.vsel is None:
@@ -2057,7 +2208,7 @@ def any_key(st, rows, k, now):
             st.vsel = None
         return True
     if k in ("up", "down", "pgup", "pgdn", "home", "end"):
-        return move_vote(st, k) if name == "votes" else scroll_list(st, name, k)
+        return move_vote(st, k) if name in SHEETS else scroll_list(st, name, k)
     return False
 
 
@@ -2385,18 +2536,20 @@ def key_help(st, args):
     """The keys that work on this screen, the most useful ones first: (key, what it does)."""
     back = [("Enter/Esc", "back")]
     move, ends = [("PgUp/PgDn", "page")], [("Home/End", "first/last")]
-    lists = [("c", "changes"), ("v", "all votes")]
+    lists = [("c", "changes"), ("v", "all votes"), ("b", "blocks"), ("B", "superblocks")]
     if st.typing:
-        return [("Enter", "keep the filter"), ("Esc", "all votes"), ("Backspace", "delete"), ("Ctrl-U", "empty"), ("↑/↓", "select")]
+        return [("Enter", "keep the filter"), ("Esc", "clear it"), ("Backspace", "delete"), ("Ctrl-U", "empty"), ("↑/↓", "select")]
     if st.vdetail:
-        out = [("↑/↓", "other votes")] + back + move + ends + lists
-    elif st.expand == "votes":
+        out = [("↑/↓", "other votes" if sheet(st) == "votes" else "other blocks")] + back + move + ends + lists
+    elif st.expand in SHEETS:
+        noun, letter = ("vote", "v") if st.expand == "votes" else ("block", "b" if st.expand == "blocks" else "B")
+        others = [x for x in lists if x[0] != letter]
         only = [("=", "only this %s" % ("day" if st.vcol == "time" else st.vcol))] if st.vcol else []
-        out = [("↑/↓", "select"), ("Enter", "open the vote"), ("←/→", "column"), ("s", "sort by it" if st.vcol else "sort by the next column"),
+        out = [("↑/↓", "select"), ("Enter", "open the " + noun), ("←/→", "column"), ("s", "sort by it" if st.vcol else "sort by the next column"),
                ("r", "reverse")] + only + [("/", "change the filter" if st.vfilter else "filter")]
-        out += ([("Esc", "all votes"), ("v", "back")] if st.vfilter else [("Esc/v", "back")]) + [("Tab", "changes")] + move + ends
+        out += ([("Esc", "clear the filter"), (letter, "back")] if st.vfilter else [("Esc/" + letter, "back")]) + others + [("Tab", "next list")] + move + ends
     elif st.expand:
-        out = [("↑/↓", "scroll")] + back + [("Tab", "votes")] + move + ends
+        out = [("↑/↓", "scroll")] + back + lists[1:] + [("Tab", "next list")] + move + ends
     elif st.detail and st.who:
         out = [("↑/↓", "scroll"), ("←/→", "other proposals"), ("n", "who has not voted") if st.who == "votes" else ("p", "votes by address")]
         out += back + move + ends + lists
@@ -2406,9 +2559,9 @@ def key_help(st, args):
         votes = ("Space", "votes on all proposals" if st.vone else "votes on this proposal only")
         if st.focus == "votes":
             out = [("↑/↓", "select"), ("Enter", "open the vote"), votes, ("/", "filter"), ("v", "whole screen"), ("Esc", "table"),
-                   ("Tab", "next list"), ("c", "changes")] + move + ends
+                   ("Tab", "next list"), lists[0]] + lists[2:] + move + ends
         elif st.focus == "changes":
-            out = [("↑/↓", "scroll"), ("Enter", "whole screen"), ("Esc", "table"), ("Tab", "next list"), ("v", "all votes")] + move + ends
+            out = [("↑/↓", "scroll"), ("Enter", "whole screen"), ("Esc", "table"), ("Tab", "next list")] + lists[1:] + move + ends
         else:
             out = [("↑/↓", "select"), ("Enter", "details"), ("p", "votes by address"), ("n", "who has not voted"), votes, ("Tab", "to the lists")] + lists + ([("Esc", "reset")] if st.nav else []) + move + ends
     if not args.no_anim:
@@ -2513,7 +2666,7 @@ def page(st, snap, args, paint, err, W, H):
     if st.vdetail:
         st.rowpos.clear()
         st.lines = {}
-        out.extend(vote_details(st, snap, args, paint, W, max(1, H - 1 - len(out))))
+        out.extend((vote_details if sheet(st) == "votes" else block_details)(st, snap, args, paint, W, max(1, H - 1 - len(out))))
         return finish(st, snap, args, paint, out, W, H)
     if st.detail:
         sel = next((r for r in snap["rows"] if st.highlight and r["hash"].startswith(st.highlight)), None)
@@ -2660,7 +2813,8 @@ def page(st, snap, args, paint, err, W, H):
     return finish(st, snap, args, paint, out, W, H)
 
 
-LIST_TEXT = {"changes": ("CHANGES SEEN THIS SESSION", "CHANGES"), "votes": ("LATEST VOTES on the network", "LATEST VOTES")}
+LIST_TEXT = {"changes": ("CHANGES SEEN THIS SESSION", "CHANGES"), "votes": ("LATEST VOTES on the network", "LATEST VOTES"),
+             "blocks": ("RECENT BLOCKS", "RECENT BLOCKS"), "superblocks": ("SUPERBLOCKS", "SUPERBLOCKS")}
 
 
 def list_items(st, name):
@@ -2674,6 +2828,8 @@ def list_line(st, snap, args, paint, name, item, full, W):
     """One item of a list; `full` is the list on the whole screen."""
     now, off = snap["now"], args.utc_offset
     hl_name = (EPIC["name"],) if paint.on and st.fx_256 else ("magenta", "b")
+    if name in ("blocks", "superblocks"):
+        return block_line(st, item, name, off, paint, hl_name)
     stamp = lambda t: time.strftime("%m-%d %H:%M" + (":%S" if name == "changes" else ""), time.gmtime(t + off * 3600))
     if name == "changes":
         ts, txt, hh = item[:3]
@@ -2710,18 +2866,94 @@ def list_line(st, snap, args, paint, name, item, full, W):
     return " " + vl
 
 
+def block_line(st, b, name, off, paint, ours):
+    """One line of the blocks or superblocks."""
+    d = b[5]
+    t = time.gmtime(b[0] + off * 3600)
+    pool = b[2][:14].ljust(14)
+    pool = paint(pool, *ours) if b[2] == "c2pool" else pool
+    if name == "blocks":
+        gap = "%s%dm%02ds" % ("-" if d["gap"] < 0 else "", abs(d["gap"]) // 60, abs(d["gap"]) % 60)
+        gap = gap.rjust(7)
+        return "   %-8d  %s  %s   %s  %5d   %7.1f kB  %.5f  %s   %s" % (
+            b[1], time.strftime("%m-%d %H:%M:%S ", t), paint(gap, "yellow") if d["gap"] >= 600 else gap, pool, d["txs"], d["size"] / 1000.0, d["fees"],
+            paint("no   ", "yellow") if d["lock"] == "no" else "yes  ", d["miner"])
+    used = "%5.1f%%" % d["used"]
+    return "   %-8d  %s   %5s   %9s   %9s   %s   %9s   %s  %s" % (
+        b[1], time.strftime("%Y-%m-%d %H:%M", t), d["count"] if d["count"] >= 0 else "?", num(d["paid"], 2), num(d["budget"], 2),
+        paint(used, "green") if d["used"] >= 95 else used, num(d["unused"], 2), pool, d["miner"])
+
+
+def block_sums(name, items, room):
+    """What the lines of a block list come to: pools by share, or the money paid."""
+    if not items:
+        return "-"
+    pools = {}
+    for b in items:
+        pools[b[2]] = pools.get(b[2], 0) + 1
+    if name == "blocks":
+        gaps = sorted(b[5]["gap"] for b in items)
+        out = "%s blocks · gap median %.1f min, longest %.0f min" % (num(len(items)), gaps[len(gaps) // 2] / 60.0, gaps[-1] / 60.0)
+        out += " · fees %.4f DASH" % sum(b[5]["fees"] for b in items)
+    else:
+        paid, budget = sum(b[5]["paid"] for b in items), sum(b[5]["budget"] for b in items)
+        out = "%d superblocks paid %s of %s DASH (%.0f%%)" % (len(items), num(paid), num(budget), 100.0 * paid / max(1e-9, budget))
+    for pool, n in sorted(pools.items(), key=lambda x: (-x[1], x[0])):
+        more = " · %s %d%%" % (pool, round(100.0 * n / len(items)))
+        if width(out + more) > room:
+            break
+        out += more
+    return out
+
+
+def block_details(st, snap, args, paint, W, room):
+    """The selected block in full: exactly `room` lines."""
+    off, items = args.utc_offset, votes_shown(st)
+    pos = next((i for i, b in enumerate(items) if b[4] == st.vsel), None)
+    b = items[pos] if pos is not None else st.vitem
+    if b is None:
+        return ["  no block selected"] + [""] * (room - 1)
+    d, big = b[5], sheet(st) == "superblocks"
+    row = lambda k, v: paint("  %-11s" % k, "dim") + v
+    out = [paint("▶ %s %s" % ("superblock" if big else "block", num(b[1])), "b", "cyan") + ("   %d of %d" % (pos + 1, len(items)) if pos is not None else "   no longer in the list"), "",
+           row("hash", b[4]), row("previous", d["prev"]),
+           row("time", time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(b[0] + off * 3600)) + (" UTC%+g" % off if off else " UTC") + ", %s ago" % ago(max(0, snap["now"] - b[0]))
+               + ("" if big else ", %d s after the block before" % d["gap"])),
+           row("pool", b[2]), row("coinbase", d["miner"]),
+           row("content", "%s transactions, %s bytes, fees %.8f DASH" % (num(d["txs"]), num(d["size"]), d["fees"])),
+           row("difficulty", num(d["difficulty"])), row("ChainLock", d["lock"])]
+    outs = sorted(d["outs"], key=lambda o: -o[1])
+    if big:
+        out.append(row("budget", "%s DASH, paid %s (%.1f%%), unused %s" % (num(d["budget"], 2), num(d["paid"], 2), d["used"], num(d["unused"], 2))))
+    names = {}
+    for r in snap["rows"]:
+        names.setdefault((r["addr"], round(r["amount"], 8)), []).append((r["name"], any(h == b[1] for h, _ in r["past"])))
+    out += ["", paint("  COINBASE PAYS %d OUTPUTS" % len(outs), "b")]
+    left = room - len(out)
+    for i, (a, v) in enumerate(outs):
+        if i == left - 1 and len(outs) > left:
+            out.append(paint("  %d more, a taller window shows them" % (len(outs) - i), "dim"))
+            break
+        known = [n for n, due in names.get((a, round(v, 8)), []) if due]
+        out.append("  %16s  %-36s %s" % (num(v, 8), a or "no address (Platform credit pool)", " or ".join(known) if big else ""))
+    return (out + [""] * room)[:room]
+
+
 def list_box(st, snap, args, paint, W, name, n, base, full=False):
     """One of the LISTS: its title and n items from where it is scrolled; the title at screen row `base`."""
     items, key = list_items(st, name)
-    heads = 1 if full and name == "votes" else 0        # the line with the column titles
+    heads = {"votes": 1, "blocks": 2, "superblocks": 2}.get(name, 0) if full else 0        # a summary of the blocks, the column titles
     n = max(1, n - heads)
-    sel = st.vsel if name == "votes" and vote_keys(st) else None
+    sel = st.vsel if name in SHEETS and vote_keys(st) else None
+    source = st.sheet_items.get(name, st.recent)
     first = list_window(st, name, items, key, n, sel)
     shown = items[first:first + n]
     st.boxes[name] = (base, base + 1 + heads, n, len(items))
     on = full or st.focus == name
     if name == "changes":
         about = ("newest first, since %s" % hm(st.start, args.utc_offset), "since %s" % hm(st.start, args.utc_offset))
+    elif name in ("blocks", "superblocks"):
+        about = ("time in the block; " + (st.block_note or "read from the node"),) * 2
     elif full:
         about = ("every current vote and the nodes back from a PoSe ban; time signed in the vote", "time signed in the vote")
     else:
@@ -2741,12 +2973,16 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
     if heads:
         if st.typing or st.vfilter:
             text = paint("  FILTER ", "b", "cyan") + paint(st.vfilter, "b", "yellow") + (paint("▏", "b") if st.typing else "")
-            count = "  " + paint("%s of %s votes" % (num(len(items)), num(len(st.recent))), "cyan")
-            tips = ["words: yes no abstain return evonode masternode, or part of a date, voter or proposal",
+            count = "  " + paint("%s of %s %s" % (num(len(items)), num(len(source)), name), "cyan")
+            tips = (["words: a part of a pool, miner, date, height or hash; or a column: %s" % x for x in
+                     (("gap>10  txs>50  size>20  pool:viabtc  time<12-27",) if name == "blocks" else ("used<90  count>15  paid>7000  time>2025",))]
+                    + [""]) if st.typing and name != "votes" else ["words: yes no abstain return evonode masternode, or part of a date, voter or proposal",
                     "yes no evonode masternode, or part of a voter or proposal", ""] if st.typing else [""]
             out = [fitting(W, *[text + count + ("  " + t if t else "") for t in tips], text)]
-        st.vhead, line = base + 1, ""
-        for col, at, _, big_first in VOTE_COLS:
+        if heads > 1:
+            out.append(paint("  " + block_sums(name, items, W - 3), "dim" if not items else ""))
+        st.vhead, line = base + heads, ""
+        for col, at, _, big_first in sheet_cols(st):
             mark = ("▼" if big_first != st.vsort[1] else "▲") if col == st.vsort[0] else ""
             text, chosen = col + (" " + mark if mark else ""), col == st.vcol
             line += " " * (at - chosen - len(plain(line))) + (paint("[" + text + "]", "b", "cyan", "rev") if chosen else
@@ -2754,13 +2990,14 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
         out.append(line)
     for i, it in enumerate(shown):
         line = list_line(st, snap, args, paint, name, it, full, W)
-        if name == "votes":
+        if name in SHEETS:
             st.vote_rows[base + 1 + heads + i] = it[4]
             if sel is not None and it[4] == sel:
                 line = vote_line(paint, "▶" + plain(line)[1:], it[2], "b", "cyan")
         out.append(line)
     if not shown:
-        out.append(paint("  " + ("nothing seen yet" if name == "changes" else "no votes on it" if one and st.recent else "no vote matches the filter" if st.recent else "votes not scanned yet"), "dim"))
+        out.append(paint("  " + ("nothing seen yet" if name == "changes" else "no votes on it" if one and st.recent else "no %s matches the filter" % name[:-1] if source else
+                                  st.block_note or "asking the node" if name != "votes" else "votes not scanned yet"), "dim"))
     return out
 
 
@@ -3187,6 +3424,7 @@ def main():
                     continue
                 if k == "quit":
                     os.kill(os.getpid(), signal.SIGTERM)    # the main thread does it, between two writes
+                    wake.set()                              # it may have fallen asleep just before the signal came
                 elif k == "esc" and st.anim is not None:
                     st.skip = True
                 elif k == "fire":
@@ -3282,6 +3520,36 @@ def main():
                     play(kinds, snap, err)
             draw(snap, err)
 
+    def read_blocks():
+        """Fill the block lists while they are open; a dash-cli of its own keeps the votes and the keys free."""
+        ask, done = Rpc(args.cli), {}
+
+        def told():
+            if st.expand in ("blocks", "superblocks"):
+                with lock:
+                    if st.vsel is None:
+                        move_vote(st, None)
+                keyed.set()
+                wake.set()
+        while True:
+            time.sleep(0.3)
+            name, last = st.expand, st.last
+            if name not in ("blocks", "superblocks") or not last:
+                continue
+            tip = last["h"] if name == "blocks" else last["sb"] - last["cycle"]
+            unlocked = name == "blocks" and any(b[5]["lock"] == "no" for b in st.sheet_items[name][:3])
+            if done.get(name, (0, 0))[0] == tip and not (unlocked and time.time() - done[name][1] > 10):
+                continue
+            try:
+                read_sheet(ask, st, name, tip, args.blocks if name == "blocks" else SUPERBLOCKS, last["cycle"], told)
+                done[name] = (tip, time.time())
+            except (RuntimeError, OSError, KeyError, IndexError, TypeError, ValueError) as e:
+                st.block_note = "can't read the blocks: " + one_line(e)[:80]
+                told()
+                time.sleep(10)
+
+    if st.keys:
+        threading.Thread(target=read_blocks, daemon=True).start()
     threading.Thread(target=ask_node, daemon=True).start()
     wake.set()
     try:
