@@ -151,8 +151,8 @@ node; the votes of a node that left the list are dropped.
 
 `LATEST VOTES` lists every current vote, newest first, and between them a `RETURN` line for each
 node back from a PoSe ban (at the time govwatch saw it, with its weight and how many proposals it
-has votes on). Both lists scroll (`Tab`, the wheel) and open on the whole screen (`c`, `v`, or a
-click on the title), where the votes also show the date and the voter. A scrolled list holds its place while new lines come in; `Home` goes back to the newest.
+has votes on). Every line names the voter, the start of its collateral outpoint. Both lists scroll (`Tab`, the wheel) and open on the whole screen (`c`, `v`, or a
+click on the title), where the votes also show the date. A scrolled list holds its place while new lines come in; `Home` goes back to the newest.
 
 ### Sort and filter
 
