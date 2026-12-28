@@ -100,6 +100,7 @@ The lines at the bottom of the screen always show the keys that work right now; 
 | `PgUp` / `PgDn` | move a page at a time |
 | `Home` / `End` | jump to the first / last proposal |
 | `Enter` | open the selected proposal; `Enter` again returns to the list |
+| `p` / `n` | the voters of the selected proposal by voting address / the active nodes that have not voted on it (see [Voters](#voters)); there `←` / `→` take another proposal |
 | `Space` | switch the latest votes under the table between all proposals and the selected one; its votes then follow `↑` / `↓` |
 | `Esc` | back to the list, then to the `--highlight` proposal and the top of the table |
 | `Tab` (`Shift-Tab` back) | move the keys to the changes seen this session, then to the latest votes, then back to the table; in the changes `↑` / `↓`, `PgUp` / `PgDn` and `Home` / `End` scroll and `Enter` or `Space` opens the list on the whole screen; in the latest votes they move a cursor and `Enter` opens the vote under it in full (see [Vote details](#vote-details)); `Esc` goes back |
@@ -134,7 +135,9 @@ like the table; `↑` / `↓` go to the next proposal without leaving the view:
   every superblock of a multi-month proposal with its date and `paid`, `missed` or `next` (see below)
 - votes by node type and the share of enabled nodes that voted
 - yes and no votes cast in the last hour up to the last 30 days, the pace per day, the best day,
-  and where that pace leads by the next trigger cutoff (a straight line, not a forecast)
+  and a forecast for the next trigger cutoff (see [Forecast](#forecast-and-vote-history))
+- from how many voting addresses the yes votes come, how much the largest one holds, and how much
+  weight voted elsewhere lately but not here
 - the absY history since the proposal was submitted, with the threshold line
 - its latest votes
 
@@ -145,6 +148,37 @@ payment is not made up later: each superblock decides for itself. Dates with `~`
 
 The history and the periods are rebuilt from the times of the current votes: when a node votes
 again, the node keeps only its newest vote, so the earlier one disappears from the past as well.
+
+### Voters
+
+One owner can run many nodes, so single nodes say little about who carries a proposal. `p` groups
+its votes by the voting address of the nodes, the greatest first, with a Pareto chart: the share of
+each address and the sum up to it, how many addresses make 80%, and what absY would be without the
+largest one. An owner may use a separate address for every node, so the real groups can be larger.
+
+`n` lists the enabled nodes that voted on another listed proposal in the last 45 days but not on
+this one, also by address: their weight, the last vote, and how many yes and no votes they cast.
+The yellow lines at the top would be enough to reach the threshold if all of them voted yes.
+
+### Forecast and vote history
+
+Most votes come in the last days before a trigger cutoff, so the pace of a quiet week says nothing.
+The forecast looks at how absY of other proposals moved from this many days before a past cutoff to
+the cutoff. Proposals that wait for their first cutoff are compared with new ones, the others with
+those carried over from an earlier cycle. It shows the middle 60% of the outcomes and how many of
+those moves would end above the threshold. With fewer than five comparable proposals there is none.
+It is a range from few cycles, not a promise.
+
+A node keeps only the newest vote of each masternode on a proposal, and nothing of proposals that
+are gone. A history file keeps them, so that the forecast gets better with every cycle:
+
+```sh
+python3 govwatch.py --record      # scan once, add the new votes to ~/.local/share/govwatch/votes.jsonl
+```
+
+Run it from a timer, for example every 15 minutes in a crontab. When the file exists, the view reads
+it and adds to it too. `--history FILE` takes another file, `--history off` none. It holds only public
+votes; without it the forecast uses the last cutoff alone.
 
 ### Changes and latest votes
 

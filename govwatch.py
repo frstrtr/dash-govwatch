@@ -21,6 +21,8 @@ Keys
   Enter               everything about the selected proposal: payments, votes by node type,
                       results per period, the absY history and its latest votes;
                       Up / Down go to the next one, Enter again returns to the list
+  p / n               the selected proposal: its votes by voting address with a Pareto chart / the
+                      nodes that voted elsewhere lately but not on it; Left / Right: other proposals
   Space               the latest votes under the table: only those on the selected proposal (they
                       follow Up / Down), Space again: all of them
   Esc                 back to the list, then to the --highlight proposal and the top of the table
@@ -122,6 +124,9 @@ DOUBLE_S = 0.45       # two clicks on a row within this time are a double click
 LISTS = ("changes", "votes")      # the two lists under the table that scroll and open on the whole screen
 WHEEL_STEP = 3        # list lines a wheel notch scrolls
 NODE_INFO_S = 600     # masternode list json (types, payments, PoSe score) is read again after this many seconds
+ACTIVE_DAYS = 45      # a node that voted on anything in this time is likely to vote again
+HISTORY = "~/.local/share/govwatch/votes.jsonl"
+FORECAST_MIN = 5      # fewer comparable proposals than this make no forecast
 NODE_FIELDS = ("proTxHash", "pospenaltyscore", "lastpaidblock", "lastpaidtime", "payee", "votingaddress")
 
 
@@ -138,6 +143,10 @@ def parse_args():
     ap.add_argument("--new-days", type=float, default=7.0, metavar="D",
                     help="mark proposals submitted in the last D days with NEW (default 7, 0 = no marks)")
     ap.add_argument("--csv", default="", help="append every refresh to this CSV file")
+    ap.add_argument("--history", default="", metavar="FILE",
+                    help="add every vote seen to this file and use it for the forecast (default: %s when it exists; off: no file)" % HISTORY)
+    ap.add_argument("--record", action="store_true",
+                    help="scan the votes once, add the new ones to the history file (made when missing) and exit; for a timer")
     ap.add_argument("--once", action="store_true", help="print one frame and exit")
     ap.add_argument("--no-color", action="store_true", help="plain text without colours")
     ap.add_argument("--color", action="store_true", help="colours even when the output is not a terminal")
@@ -161,6 +170,8 @@ def parse_args():
     for name in ("interval", "tempo_every"):
         if getattr(args, name) < 1:
             ap.error("--%s needs at least 1 second" % name.replace("_", "-"))
+    if args.record and args.history == "off":
+        ap.error("--record needs a history file")
     if args.rows < 0:
         ap.error("--rows can't be negative")
     if not 0 <= args.new_days < float("inf"):
@@ -507,6 +518,14 @@ class State:
         self.vitem = None     # that line, kept for when the vote is replaced
         self.vdetail = False  # Enter opened the selected vote in full
         self.vsort = ("time", False)  # on the whole screen: the column the votes are sorted by, and is its order reversed
+        self.who = None       # the page about the voters of the selected proposal: "votes" by address, or the "silent" ones
+        self.who_from = False # was it opened from the details?
+        self.wtop, self.wpage, self.wrows = 0, 1, 0      # its first line shown, lines per page, lines in all
+        self.wcache = {}      # what was worked out for a proposal from the last scan
+        self.hist_path = None # the history file, if there is one
+        self.old_votes = {}   # short vote hash -> (time, short proposal hash, outcome, weight, short voter), from that file
+        self.old_props = {}   # short hash -> (created, start, end)
+        self.cuts = {}        # height of a past trigger cutoff -> its time
         self.vone = False     # the list under the table shows only the votes on the selected proposal
         self.vauto = None     # the filter that the whole screen got from that
         self.vcol = None      # the column chosen with Left / Right
@@ -1397,6 +1416,161 @@ def scan_tempo(rpc, st, rows):
     st.tempo_at = now
 
 
+def short_hash(text):
+    """The start of a hash, enough to tell them apart; a voter keeps the output index: 'txid-1'."""
+    txid, dash, idx = clean(text).partition("-")
+    return txid[:16] + dash + idx
+
+
+def open_history(st, args):
+    """Read the history file: one JSON list per line, ["vote", ...], ["prop", ...] or ["cut", ...]; a damaged line is skipped."""
+    if args.history == "off":
+        return
+    path = os.path.expanduser(args.history or HISTORY)
+    if not (args.history or args.record or os.path.exists(path)):
+        return
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                    if d[0] == "vote":
+                        st.old_votes[str(d[1])] = (int(d[2]), str(d[3]), str(d[4]), int(d[5]), str(d[6]))
+                    elif d[0] == "prop":
+                        st.old_props[str(d[1])] = (int(d[2]), int(d[3]), int(d[4]))
+                    elif d[0] == "cut":
+                        st.cuts[int(d[1])] = int(d[2])
+                except (ValueError, TypeError, IndexError, KeyError):
+                    continue
+    st.hist_path = path
+
+
+def keep_history(rpc, st, snap):
+    """After a scan: remember the votes, proposals and the last cutoff, and add what is new to the file. Number of new votes."""
+    new = []
+    cut = snap["win"] if snap["h"] >= snap["win"] else snap["win"] - snap["cycle"]
+    if cut > 0 and cut not in st.cuts:
+        st.cuts[cut] = int(rpc("getblockheader", rpc("getblockhash", cut))["time"])
+        new.append(["cut", cut, st.cuts[cut]])
+    for r in snap["rows"]:
+        key = short_hash(r["hash"])
+        if key not in st.old_props:
+            st.old_props[key] = (r["created"], r["start"], r["end"])
+            new.append(["prop", key, r["created"], r["start"], r["end"], r["name"]])
+    n = 0
+    for t, hh, outcome, w, vk, voter in (v for v in st.recent if v[2] != "RETURN"):
+        key = short_hash(vk)
+        if key not in st.old_votes:
+            v = st.old_votes[key] = (t, short_hash(hh), clean(outcome), w, short_hash(voter))
+            new.append(["vote", key] + list(v))
+            n += 1
+    if st.hist_path and new:
+        os.makedirs(os.path.dirname(os.path.abspath(st.hist_path)), exist_ok=True)
+        text = "".join(json.dumps(x, separators=(",", ":")) + "\n" for x in new)
+        with open(st.hist_path, "ab+") as f:
+            if f.tell():
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":               # the last writer was cut off: start a new line
+                    text = "\n" + text
+            f.write(text.encode())                   # one write: a second govwatch adds its own lines, doubles do no harm
+    return n
+
+
+def voters(st, r, now):
+    """Who stands behind the votes on a proposal, by voting address, and who is silent. None until the node list is read.
+
+    {"yes" / "no" / "abstain": [(weight, address, evonodes, masternodes)...], "silent": [(weight, address, evonodes,
+    masternodes, last vote, yes votes, no votes)...]}, the greatest first. Silent: enabled nodes without a vote on this
+    proposal that voted on another listed one in the last ACTIVE_DAYS.
+    """
+    if not st.node_info or r["hash"] not in st.votes:
+        return None
+    made_from = (st.recent, st.node_info)
+    old = st.wcache.get(r["hash"])
+    if old and old[0][0] is made_from[0] and old[0][1] is made_from[1]:
+        return old[1]
+    home = lambda voter: st.node_info.get(voter, {}).get("votingaddress") or "node " + voter[:12] + "…"
+    out, here = {}, set()
+    for outcome in ("yes", "no", "abstain"):
+        groups = {}
+        for t, o, w, voter, _ in st.votes[r["hash"]]:
+            here.add(voter)
+            if o == outcome:
+                g = groups.setdefault(home(clean(voter)), [0, 0, 0])
+                g[0] += w
+                g[1 if w >= 4 else 2] += 1
+        out[outcome] = sorted(((g[0], a, g[1], g[2]) for a, g in groups.items()), key=lambda g: (-g[0], g[1]))
+    nodes = {}
+    for v in st.recent:
+        if v[2] == "RETURN" or v[5] in here or st.mn_status is None or st.mn_status.get(clean(v[5])) != "ENABLED":
+            continue
+        n = nodes.setdefault(v[5], [v[3], 0, 0, 0])
+        n[1] = max(n[1], v[0])
+        n[2] += v[2] == "yes"
+        n[3] += v[2] == "no"
+    groups = {}
+    for voter, (w, last, yes, no) in nodes.items():
+        if now - last < ACTIVE_DAYS * 86400:
+            g = groups.setdefault(home(clean(voter)), [0, 0, 0, 0, 0, 0])
+            g[0] += w
+            g[1 if w >= 4 else 2] += 1
+            g[3] = max(g[3], last)
+            g[4] += yes
+            g[5] += no
+    out["silent"] = sorted(((g[0], a) + tuple(g[1:]) for a, g in groups.items()),
+                           key=lambda g: (-g[0], -g[5] / float(max(1, g[5] + g[6])), -g[4], g[1]))
+    st.wcache[r["hash"]] = (made_from, out)
+    return out
+
+
+def enough(groups, part):
+    """How many of the greatest groups it takes to reach a weight; None when all of them don't."""
+    total = 0
+    for i, g in enumerate(groups):
+        total += g[0]
+        if total >= part:
+            return i + 1
+    return None
+
+
+def absy_at(votes, t):
+    """absY at a time from [(time, voter, signed weight)...] in order of time: the newest vote of each node counts."""
+    last = {}
+    for when, voter, w in votes:
+        if when > t:
+            break
+        last[voter] = w
+    return sum(last.values())
+
+
+def forecast(st, snap, r, cut_t, now):
+    """How comparable proposals moved from this point before a cutoff to the cutoff: their sorted changes of absY and the
+    number of cycles they come from. Comparable: new ones for a proposal that has not seen a cutoff yet, else those
+    that were carried over from an earlier cycle.
+    """
+    if not st.cuts or not st.old_votes:
+        return [], 0
+    key = ("move", r["hash"])
+    old = st.wcache.get(key)
+    if old and old[0] == (st.tempo_at, snap["h"]):
+        return old[1]
+    month = snap["cycle"] * TARGET_SPACING
+    left, new = cut_t - now, r["created"] > max(st.cuts.values())
+    by = {}
+    for t, h, outcome, w, voter in sorted(st.old_votes.values()):
+        by.setdefault(h, []).append((t, voter, {"yes": w, "no": -w}.get(outcome, 0)))
+    moves, cycles = [], set()
+    for height, c in st.cuts.items():
+        for h, votes in by.items():
+            created, _, end = st.old_props.get(h, (0, 0, 0))
+            if not created or created > c or end + SB_FUDGE < c or (created > c - month) != new:
+                continue
+            moves.append(absy_at(votes, c) - absy_at(votes, c - left))
+            cycles.add(height)
+    st.wcache[key] = ((st.tempo_at, snap["h"]), (sorted(moves), len(cycles)))
+    return st.wcache[key][1]
+
+
 def is_marked(st, h):
     """The selected proposal and the --highlight one both get the biggest show."""
     return any(x and h.startswith(x) for x in (st.highlight, st.home))
@@ -1410,7 +1584,7 @@ KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"
            b"\r": "open", b"\n": "open", b" ": "space", b"q": "quit", b"Q": "quit", b"\t": "tab",
            b"c": "changes", b"C": "changes", b"v": "votes", b"V": "votes",
            b"s": "sort", b"S": "sort", b"r": "reverse", b"R": "reverse", b"/": "filter",
-           b"h": "left", b"l": "right", b"=": "only"}
+           b"p": "voters", b"P": "voters", b"n": "silent", b"N": "silent", b"h": "left", b"l": "right", b"=": "only"}
 ESC_SEQ = re.compile(rb"\x1b(\[[<0-9;]*[@-~]|O[@-~])")
 MOUSE = re.compile(rb"\[<(\d+);(\d+);(\d+)M")          # a button press in the SGR form: button; column; row
 
@@ -1665,6 +1839,12 @@ def vote_detail_key(st, k, now):
 
 def handle_key(st, rows, k, now):
     """One key or mouse event. True when the screen has to change."""
+    if st.who:
+        if k not in LISTS:
+            return who_key(st, rows, k, now)
+        st.who = None
+    elif k in ("voters", "silent"):
+        return open_who(st, rows, k)
     was, chosen = st.expand, st.highlight
     if k == "space":
         if st.expand or st.detail or st.vdetail or st.focus == "changes":
@@ -1692,6 +1872,38 @@ def handle_key(st, rows, k, now):
     elif st.vone and st.highlight != chosen and not st.expand:                # another proposal: its votes from the top
         top_votes(st)
     return hit
+
+
+def open_who(st, rows, k):
+    """p or n: the voters of the selected proposal by address, or those who have not voted on it."""
+    if st.expand or st.vdetail or not rows:
+        return False
+    if not any(st.highlight and r["hash"].startswith(st.highlight) for r in rows):
+        st.highlight, st.nav = rows[min(st.top, len(rows) - 1)]["hash"], True        # nothing selected: the first row
+    st.who, st.who_from, st.detail, st.wtop = "votes" if k == "voters" else "silent", st.detail, True, 0
+    return True
+
+
+def who_key(st, rows, k, now):
+    """Keys on the page about the voters: up and down scroll, left and right take another proposal, p and n switch."""
+    if k in ("voters", "silent"):
+        st.who, st.wtop = "votes" if k == "voters" else "silent", 0
+        return True
+    if k in ("left", "right"):
+        st.wtop = 0
+        return move_selection(st, rows, "up" if k == "left" else "down")
+    if k in ("open", "space", "esc") or k[0] == "click":
+        if k[0] == "click":
+            st.clicked = (None, now)
+        st.who, st.detail = None, st.who_from
+        return True
+    step = {"up": -1, "down": 1, "pgup": -st.wpage, "pgdn": st.wpage, "home": -st.wrows, "end": st.wrows}.get(k)
+    if k[0] == "wheel":
+        step = WHEEL_STEP * k[2]
+    if step is None:
+        return False
+    was, st.wtop = st.wtop, max(0, min(st.wtop + step, st.wrows - st.wpage))
+    return st.wtop != was
 
 
 def top_votes(st):
@@ -2072,15 +2284,21 @@ def details(st, snap, r, args, paint, W, room, base):
         cut = snap["win"] if snap["win"] > snap["h"] else snap["win"] + snap["cycle"]       # the next cutoff that can still count
         if s != "ended" and n and (cut == snap["win"] or k < n):
             t = now + (cut - snap["h"]) * bt
-            then = int(round(r["abs"] + per_day * (t - now) / 86400))
-            if need and then >= thr:
-                txt = "it reaches the threshold in about %s, before" % ago(need / per_day * 86400)
-            elif need or then < thr:
-                txt = "absY is about %d, %d short, at" % (then, thr - then)
-            else:
-                txt = "it is still above the threshold at"
-            pace = [paint("  at this pace %s the next trigger cutoff (block %s, ~%s)" % (txt, num(cut), stamp(t)),
-                          "green" if then >= thr else "yellow")]
+            moves, cycles = forecast(st, snap, r, t, now)
+            if len(moves) >= FORECAST_MIN:
+                low, high = (moves[int(round(q * (len(moves) - 1)))] for q in (0.2, 0.8))
+                good = sum(1 for m in moves if r["abs"] + m >= thr)
+                text = "  forecast for the cutoff ~%s: absY %d to %d" % (stamp(t)[:5], r["abs"] + low, r["abs"] + high)
+                odds = " · above the threshold in %d of %d cases" % (good, len(moves))
+                base = " (%s proposals, %s)" % ("new" if r["created"] > max(st.cuts.values()) else "carried-over",
+                                                "last cycle" if cycles == 1 else "%d cycles" % cycles)
+                pace = [paint(fitting(W, text + odds + base, text + odds, text), "green" if good * 2 > len(moves) else "yellow")]
+    who = voters(st, r, now)
+    if who and who["yes"]:
+        top = who["yes"][0][0]
+        text = "yes from %d voting addresses, the largest %d of %d (%d%%)" % (len(who["yes"]), top, r["yes"], round(100.0 * top / max(1, r["yes"])))
+        silent = "weight %s voted elsewhere lately, but not here" % num(sum(g[0] for g in who["silent"]))
+        pace.append(fitting(W, "  " + text + " · " + silent, "  " + text))
     facts = ["  " + " · ".join(facts)] + pace if facts else []
 
     # fit: drop the least important parts first, then let the chart and the vote list grow
@@ -2179,8 +2397,11 @@ def key_help(st, args):
         out += ([("Esc", "all votes"), ("v", "back")] if st.vfilter else [("Esc/v", "back")]) + [("Tab", "changes")] + move + ends
     elif st.expand:
         out = [("↑/↓", "scroll")] + back + [("Tab", "votes")] + move + ends
+    elif st.detail and st.who:
+        out = [("↑/↓", "scroll"), ("←/→", "other proposals"), ("n", "who has not voted") if st.who == "votes" else ("p", "votes by address")]
+        out += back + move + ends + lists
     elif st.detail:
-        out = [("↑/↓", "other proposals")] + back + move + ends + lists
+        out = [("↑/↓", "other proposals"), ("p", "votes by address"), ("n", "who has not voted")] + back + move + ends + lists
     else:
         votes = ("Space", "votes on all proposals" if st.vone else "votes on this proposal only")
         if st.focus == "votes":
@@ -2189,7 +2410,7 @@ def key_help(st, args):
         elif st.focus == "changes":
             out = [("↑/↓", "scroll"), ("Enter", "whole screen"), ("Esc", "table"), ("Tab", "next list"), ("v", "all votes")] + move + ends
         else:
-            out = [("↑/↓", "select"), ("Enter", "details"), votes, ("Tab", "to the lists")] + lists + ([("Esc", "reset")] if st.nav else []) + move + ends
+            out = [("↑/↓", "select"), ("Enter", "details"), ("p", "votes by address"), ("n", "who has not voted"), votes, ("Tab", "to the lists")] + lists + ([("Esc", "reset")] if st.nav else []) + move + ends
     if not args.no_anim:
         out = [("Esc", "end the show")] + [(x[0].replace("/Esc", "").replace("Esc/", ""), x[1]) for x in out if x[0] != "Esc"] if st.anim is not None else out + [("f", "show")]
     if st.mouse:
@@ -2288,7 +2509,7 @@ def page(st, snap, args, paint, err, W, H):
     out.append(banner(st.fx_label or "◆ NEW BLOCK %s ◆" % num(h), st.anim, W, paint) if st.anim is not None else "")
 
     st.boxes, st.vote_rows, st.vhead, st.utc_offset = {}, {}, None, args.utc_offset
-    st.view = "vote" if st.vdetail else ("details" if st.detail else (st.expand or ""))
+    st.view = "vote" if st.vdetail else (st.who if st.who and st.detail else "details" if st.detail else (st.expand or ""))
     if st.vdetail:
         st.rowpos.clear()
         st.lines = {}
@@ -2298,9 +2519,12 @@ def page(st, snap, args, paint, err, W, H):
         sel = next((r for r in snap["rows"] if st.highlight and r["hash"].startswith(st.highlight)), None)
         if sel is not None:
             st.rowpos.clear()
+            if st.who:
+                out.extend(who_page(st, snap, sel, args, paint, W, max(1, H - 1 - len(out))))
+                return finish(st, snap, args, paint, out, W, H)
             out.extend(details(st, snap, sel, args, paint, W, max(1, H - 1 - len(out)), len(out)))
             return finish(st, snap, args, paint, out, W, H)
-        st.detail, st.view = False, st.expand or ""       # it is gone from the node's list: back to the table
+        st.detail, st.who, st.view = False, None, st.expand or ""       # it is gone from the node's list: back to the table
     if st.expand:
         st.rowpos.clear()
         st.lines = {}
@@ -2540,6 +2764,66 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
     return out
 
 
+def who_page(st, snap, r, args, paint, W, room):
+    """The voters of the selected proposal by voting address, a Pareto chart; or the active nodes that have not voted on it."""
+    now, off = snap["now"], args.utc_offset
+    mark = (EPIC["name"],) if paint.on and st.fx_256 else ("magenta", "b")
+    who, need = voters(st, r, now), max(0, snap["thr"] - r["abs"])
+    title = paint("▶ %d of %d  %s" % (snap["rows"].index(r) + 1, len(snap["rows"]), r["name"]), *mark)
+    title += "   " + paint("VOTES BY VOTING ADDRESS" if st.who == "votes" else "HAVE NOT VOTED ON IT YET", "b", "cyan")
+    if who is None:
+        return ([title, "", "  the votes and the node list are not read yet"] + [""] * room)[:room]
+    size = 34 if W >= 100 else 12
+    addr = lambda a: (a if len(a) <= size else a[:size - 1] + "…").ljust(size)
+    nodes = lambda e, m: ", ".join("%d %s%s" % (n, k, "s" if n > 1 else "") for n, k in ((e, "evonode"), (m, "masternode")) if n)
+    pct = lambda a, b: "%d%%" % round(100.0 * a / b) if b else "-"
+    rows, about = [], []
+    if st.who == "votes":
+        top = max([r["yes"], r["no"], r["ab"], 1])
+        head = "  %4s  %s  %-7s %6s  %5s  %5s  " % ("#", "voting address".ljust(size), "vote", "weight", "share", "sum")
+        wide = W - 1 - len(head) - 27 if W >= 128 else W - 1 - len(head)
+        head += "nodes".ljust(27) if W >= 128 else ""
+        head += "Pareto: ▓ this address, ┃ all up to here"[:wide] if wide >= 12 else ""
+        for outcome, style in (("yes", ("green",)), ("no", ("red",)), ("abstain", ())):
+            groups, total, upto = who[outcome], sum(g[0] for g in who[outcome]), 0
+            if not groups:
+                about.append("  %-7s none" % outcome)
+                continue
+            text = "  %-7s weight %d from %d address%s · the largest %d (%s)" % (outcome, total, len(groups), "es" if len(groups) > 1 else "",
+                                                                                groups[0][0], pct(groups[0][0], total))
+            if outcome != "abstain":
+                text += ", without it absY %d" % (r["abs"] + (groups[0][0] if outcome == "no" else -groups[0][0]))
+            about.append(text + " · 80%% from %d" % enough(groups, 0.8 * total))
+            for i, (w, a, e, m) in enumerate(groups):
+                line = "  %4d  %s  %s %6d  %5s  %5s  " % (i + 1, addr(a), paint("%-7s" % outcome, *style), w, pct(w, total), pct(upto + w, total))
+                line += nodes(e, m).ljust(27) if W >= 128 else ""
+                if wide >= 12:
+                    full = max(1, int(round(wide * total / float(top))))
+                    x0, x1 = int(full * upto / float(total)), int(math.ceil(full * (upto + w) / float(total)))
+                    line += paint("·" * x0, "dim") + paint("▓" * max(0, x1 - x0 - 1), *style) + paint("┃", "b", *style)
+                rows.append(line)
+                upto += w
+    else:
+        groups, upto = who["silent"], 0
+        at = enough(groups, need) if need else None
+        about = ["  weight %s on %s addresses: enabled nodes that voted on another proposal in the last %d days, but not on this one"
+                 % (num(sum(g[0] for g in groups)), num(len(groups)), ACTIVE_DAYS),
+                 "  %d short: yes votes of the first %d addresses would be enough" % (need, at) if at else
+                 ("  %d short: more than all of them together" % need if need else "  it is %d above the threshold" % (r["abs"] - snap["thr"]))]
+        head = "  %4s  %s  %6s  %6s  %-11s  %11s  %s" % ("#", "voting address".ljust(size), "weight", "sum", "last vote", "yes/no cast", "nodes")
+        for i, (w, a, e, m, last, yes, no) in enumerate(groups):
+            upto += w
+            line = "  %4d  %s  %6d  %6d  %-11s  %5d/%-5d  %s" % (i + 1, addr(a), w, upto, time.strftime("%m-%d %H:%M", time.gmtime(last + off * 3600)),
+                                                                yes, no, nodes(e, m))
+            rows.append(paint(line, "yellow") if at and i < at else line)
+    st.wpage, st.wrows = max(1, room - len(about) - 4), len(rows)
+    st.wtop = max(0, min(st.wtop, len(rows) - st.wpage))
+    shown = rows[st.wtop:st.wtop + st.wpage]
+    below = len(rows) - st.wtop - len(shown)
+    where = " · ".join(x for x in ("%d–%d of %d" % (st.wtop + 1, st.wtop + len(shown), len(rows)) if shown else "", "▼ %d more" % below if below else "") if x)
+    return ([title + "   " + paint(where, "cyan")] + about + ["", paint(head, "b")] + shown + [""] * room)[:room]
+
+
 def vote_details(st, snap, args, paint, W, room):
     """The selected line of the latest votes list in full, in place of the table: exactly `room` lines.
 
@@ -2719,7 +3003,11 @@ def main():
     st.ascii_tags = args.frames
     st.keys = tty and sys.stdin.isatty()
     wake, keyed, resized, cue = (threading.Event() for _ in range(4))
-    cues, votes_due = set(), [False]
+    cues, votes_due, added = set(), [False], [0]
+    try:
+        open_history(st, args)
+    except OSError as e:
+        sys.exit("can't read the history file: " + one_line(e))
 
     def refresh():
         """Ask the node once: (snapshot or None, error text)."""
@@ -2734,6 +3022,10 @@ def main():
             if since_scan >= args.tempo_every or (votes_due[0] and since_scan >= 5):
                 votes_due[0] = False
                 scan_tempo(rpc, st, snap["rows"])
+                try:
+                    added[0] = keep_history(rpc, st, snap)
+                except OSError as e:
+                    return snap, "can't write the history file: " + one_line(e)
         except (RuntimeError, OSError) as e:
             return None, "RPC error: " + one_line(e)[:200]
         except Exception as e:      # an answer that this script doesn't understand: keep the screen alive
@@ -2744,6 +3036,13 @@ def main():
             except OSError as e:
                 return snap, "can't write the CSV file: " + one_line(e)
         return snap, ""
+
+    if args.record:
+        snap, err = refresh()
+        if snap is None or err:
+            sys.exit(err)
+        print("%d new votes, %d in all: %s" % (added[0], len(st.old_votes), st.hist_path))
+        return
 
     if args.once:
         snap, err = refresh()
