@@ -28,11 +28,15 @@ Keys
                       cursor and Enter or Space opens that vote in full (Up / Down: the next
                       vote, Enter again: back); Esc goes back
   c / v               open the changes seen this session / the latest votes on the whole screen
-  s / r               votes on the whole screen: sort by the next column / reverse the order
-                      (a click on a column title does the same)
+  Left / Right        votes on the whole screen: choose a column (h / l too)
+  s / r               there: sort by the chosen column, again: reverse the order; without a chosen
+                      one s takes the next column (a click on a column title sorts as well)
+  =                   there: only the votes with the value under the cursor in the chosen column
+                      (this voter, this proposal, this day...); the same again takes it back
   /                   votes: type words to filter them; yes, no, abstain, return, evonode (evo, x4)
                       and masternode (mn, x1) match the vote and the node type, anything else a
-                      part of the date, voter or proposal; Enter keeps the filter, Esc clears it
+                      part of the date, voter or proposal; with a chosen column the text is for that
+                      column (voter:0bbf); Enter keeps the filter, Esc clears it
   f                   fire a show
   Mouse               a click selects a proposal, a double click opens it, a click in the
                       details goes back, the wheel moves the selection; over the changes or the
@@ -499,6 +503,7 @@ class State:
         self.vitem = None     # that line, kept for when the vote is replaced
         self.vdetail = False  # Enter opened the selected vote in full
         self.vsort = ("time", False)  # on the whole screen: the column the votes are sorted by, and is its order reversed
+        self.vcol = None      # the column chosen with Left / Right
         self.vfilter = ""     # and the words a vote must match
         self.typing = False   # the keys go into the filter
         self.vcache = None    # (what the last sorted and filtered list was made from, the list)
@@ -1393,11 +1398,13 @@ def is_marked(st, h):
 
 KEY_SEQ = {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down", b"[5~": "pgup", b"[6~": "pgdn",
            b"[H": "home", b"OH": "home", b"[1~": "home", b"[7~": "home",
-           b"[F": "end", b"OF": "end", b"[4~": "end", b"[8~": "end", b"[Z": "backtab"}
+           b"[F": "end", b"OF": "end", b"[4~": "end", b"[8~": "end", b"[Z": "backtab",
+           b"[D": "left", b"OD": "left", b"[C": "right", b"OC": "right"}
 KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"F": "fire",
            b"\r": "open", b"\n": "open", b" ": "open", b"q": "quit", b"Q": "quit", b"\t": "tab",
            b"c": "changes", b"C": "changes", b"v": "votes", b"V": "votes",
-           b"s": "sort", b"S": "sort", b"r": "reverse", b"R": "reverse", b"/": "filter"}
+           b"s": "sort", b"S": "sort", b"r": "reverse", b"R": "reverse", b"/": "filter",
+           b"h": "left", b"l": "right", b"=": "only"}
 ESC_SEQ = re.compile(rb"\x1b(\[[<0-9;]*[@-~]|O[@-~])")
 MOUSE = re.compile(rb"\[<(\d+);(\d+);(\d+)M")          # a button press in the SGR form: button; column; row
 
@@ -1518,10 +1525,41 @@ FILTER_WORDS = {"yes": (2, "yes"), "no": (2, "no"), "abstain": (2, "abstain"), "
                 "x4": (3, 4), "evo": (3, 4), "evonode": (3, 4), "x1": (3, 1), "mn": (3, 1), "masternode": (3, 1)}
 
 
+def col_word(word):
+    """'voter:0bbf' -> ("voter", ":", "0bbf"), 'vote=no' -> ("vote", "=", "no"); None for a word without a column."""
+    m = re.match("(%s)([:=])(.*)$" % "|".join(c[0] for c in VOTE_COLS), word)
+    return m.groups() if m else None
+
+
+def col_values(st, v, col):
+    """What a vote shows in a column, in lower case; the first one is what the key = filters by."""
+    if col == "time":
+        t = time.gmtime(v[0] + st.utc_offset * 3600)
+        return [time.strftime("%m-%d", t), time.strftime("%m-%d %H:%M", t)]
+    if col == "vote":
+        return [v[2].lower()]
+    if col == "type":
+        return ["x4", "evonode"] if v[3] >= 4 else ["x1", "mn", "masternode"]
+    if col == "voter":
+        txid, _, idx = v[5].partition("-")
+        return [(txid[:12] + "-" + idx).lower(), v[5].lower()]
+    name = st.names.get(v[1], "").lower()
+    return [name, v[1]] if name and " " not in name else [v[1], name]
+
+
 def vote_match(st, v, words):
-    """Every word fits the vote: yes, no, evonode... as a whole word, anything else as a part of its date, voter or proposal."""
+    """Every word fits the vote: yes, no, evonode... as a whole word, anything else as a part of its date, voter or proposal.
+
+    column:text looks for a part of that column only, column=text for the whole value.
+    """
     text = None
     for word in words:
+        own = col_word(word)
+        if own:
+            col, how, value = own
+            if value and not any(value == x if how == "=" else value in x for x in col_values(st, v, col)):
+                return False
+            continue
         if word in FILTER_WORDS:
             field, value = FILTER_WORDS[word]
             if v[field] != value:
@@ -1559,6 +1597,7 @@ def type_filter(st, ch):
     old = st.vfilter
     if ch in (b"\r", b"\n"):
         st.typing = False
+        st.vfilter = " ".join(w for w in old.split() if w[-1] not in ":=" or not col_word(w.lower()))      # a column without a text
         return True
     if ch in (b"\x7f", b"\x08"):
         st.vfilter = old[:-1]
@@ -1623,6 +1662,7 @@ def handle_key(st, rows, k, now):
         hit = any_key(st, rows, k, now)
     if st.expand != was and "votes" in (was, st.expand):
         st.typing = st.typing and st.expand == "votes"
+        st.vcol = None
         if st.vsort != ("time", False) or st.vfilter.strip() or st.vsel is None:       # the two lists differ
             st.scroll["votes"], st.anchor["votes"], st.vsel = 0, None, None
             if vote_keys(st):
@@ -1630,18 +1670,49 @@ def handle_key(st, rows, k, now):
     return hit
 
 
+def other_words(st):
+    """The words of the filter: (those for anything else, those for the chosen column)."""
+    words = st.vfilter.split()
+    own = [w for w in words if (col_word(w.lower()) or ("",))[0] == st.vcol]
+    return [w for w in words if w not in own], own
+
+
+def only_value(st):
+    """Keep the votes that have the value under the cursor in the chosen column; the same again takes that back."""
+    item = next((v for v in votes_shown(st) if v[4] == st.vsel), None)
+    if st.vcol is None or item is None or not col_values(st, item, st.vcol)[0]:
+        return False
+    rest, own = other_words(st)
+    word = "%s=%s" % (st.vcol, col_values(st, item, st.vcol)[0])
+    st.vfilter = " ".join(rest + ([word] if own != [word] else []))
+    first_vote(st)
+    st.vsel = item[4]                                    # the cursor stays on its vote
+    return True
+
+
 def view_key(st, k):
     """Sort and filter keys of the votes on the whole screen. None when the key is for something else."""
-    if k[0] == "click" and k[1] == st.vhead:
-        col = next((c[0] for c in reversed(VOTE_COLS) if k[2] >= c[1]), "time")
+    names = [c[0] for c in VOTE_COLS]
+    if k in ("left", "right"):
+        if st.typing:
+            return False
+        st.vcol = names[(names.index(st.vcol or st.vsort[0]) + (1 if k == "right" else -1)) % len(names)]
+        return True
+    if k == "only":
+        return only_value(st)
+    if k[0] == "click" and k[1] == st.vhead or k == "sort" and st.vcol:
+        col = st.vcol if k == "sort" else next((c[0] for c in reversed(VOTE_COLS) if k[2] >= c[1] - 1), "time")
         st.vsort = (col, not st.vsort[1] if col == st.vsort[0] else False)
+        st.vcol = st.vcol and col
     elif k == "sort":
-        names = [c[0] for c in VOTE_COLS]
         st.vsort = (names[(names.index(st.vsort[0]) + 1) % len(names)], False)
     elif k == "reverse":
         st.vsort = (st.vsort[0], not st.vsort[1])
     elif k == "filter":
         st.typing = True
+        if st.vcol:                                      # the text goes into the chosen column
+            rest, own = other_words(st)
+            st.vfilter = " ".join(rest + (own or [st.vcol + ":"]))
         return True
     elif k == "esc" and (st.typing or st.vfilter):       # the first Esc clears the filter, the next one leaves
         st.typing, st.vfilter = False, ""
@@ -2344,8 +2415,10 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
                  % LIST_TEXT[LISTS[1 - LISTS.index(name)]][1].lower(), "↑/↓ PgUp/PgDn: scroll · Enter: back", "Enter: back"]
     if full and name == "votes":
         esc = "Esc: all votes" if st.vfilter else "Esc: back"
-        hints = ["↑/↓: select · Enter: the vote in full · s or a click on a column: sort · r: reverse · /: filter · " + esc,
-                 "Enter: the vote · s: sort · r: reverse · /: filter · " + esc, "s: sort · r: reverse · /: filter", "s: sort · /: filter"]
+        only = "=: only this %s · " % ("day" if st.vcol == "time" else st.vcol) if st.vcol else ""
+        hints = ["↑/↓: select · Enter: the vote in full · ←/→: column · s: sort · r: reverse · %s/: filter · " % only + esc,
+                 "Enter: the vote · ←/→: column · s: sort · %s/: filter · " % only + esc, "←/→: column · s: sort · %s/: filter · " % only + esc,
+                 "←/→: column · s: sort · %s/: filter" % only, "←/→: column · s · = · /", "←/→: column"]
     elif on and name == "votes":
         hints = ["↑/↓, PgUp/PgDn or the wheel: select · Enter or a double click: the vote in full · v: whole screen · Esc: table",
                  "↑/↓: select · Enter: the vote · Esc: table", "Esc: table"]
@@ -2365,14 +2438,18 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
         if st.typing or st.vfilter:
             text = paint("  FILTER ", "b", "cyan") + paint(st.vfilter, "b", "yellow") + (paint("▏", "b") if st.typing else "")
             count = "  " + paint("%s of %s votes" % (num(len(items)), num(len(st.recent))), "cyan")
+            only = "=: only this %s · " % ("day" if st.vcol == "time" else st.vcol) if st.vcol else ""
             tips = ["Enter: keep it · Esc: all votes · words: yes no abstain return evonode masternode, or part of a date, voter or proposal",
                     "yes no evonode masternode, part of a voter or proposal · Enter · Esc", "Enter: keep · Esc: all"] if st.typing else \
-                   ["Enter: the vote in full · s: sort · r: reverse · /: change · Esc: all votes", "/: change · Esc: all votes"]
+                   ["Enter: the vote in full · ←/→: column · s: sort · r: reverse · %s/: change · Esc: all votes" % only,
+                    "←/→: column · s: sort · %s/: change · Esc: all votes" % only, "/: change · Esc: all votes", "Esc: all"]
             out = [fitting(W, *[text + count + "  " + paint(t, "dim") for t in tips], text + count, text)]
         st.vhead, line = base + 1, ""
         for col, at, _, big_first in VOTE_COLS:
             mark = ("▼" if big_first != st.vsort[1] else "▲") if col == st.vsort[0] else ""
-            line += " " * (at - len(plain(line))) + paint(col + (" " + mark if mark else ""), *(("b", "cyan") if mark else ("b",)))
+            text, chosen = col + (" " + mark if mark else ""), col == st.vcol
+            line += " " * (at - chosen - len(plain(line))) + (paint("[" + text + "]", "b", "cyan", "rev") if chosen else
+                                                              paint(text, *(("b", "cyan") if mark else ("b",))))
         out.append(line)
     for i, it in enumerate(shown):
         line = list_line(st, snap, args, paint, name, it, full, W)

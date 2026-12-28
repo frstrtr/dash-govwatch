@@ -101,7 +101,9 @@ the big digits.
 | `Esc` | back to the list, then to the `--highlight` proposal and the top of the table |
 | `Tab` (`Shift-Tab` back) | move the keys to the changes seen this session, then to the latest votes, then back to the table; in the changes `↑` / `↓`, `PgUp` / `PgDn` and `Home` / `End` scroll and `Enter` or `Space` opens the list on the whole screen; in the latest votes they move a cursor and `Enter` or `Space` opens the vote under it in full (see [Vote details](#vote-details)); `Esc` goes back |
 | `c` / `v` | open the changes seen this session / the latest votes on the whole screen; the same key again returns (`Tab` there switches between the two) |
-| `s` / `r` | in the latest votes on the whole screen: sort by the next column (time, vote, type, voter, proposal) / reverse the order; a click on a column title does the same |
+| `←` / `→` (`h` / `l`) | in the latest votes on the whole screen: choose a column (time, vote, type, voter, proposal) |
+| `s` / `r` | there: sort by the chosen column (again: reverse) / reverse the order; without a chosen column `s` takes the next one; a click on a column title sorts as well |
+| `=` | there: only the votes with the value under the cursor in the chosen column; the same again takes it back |
 | `/` | in the latest votes: filter them (see [Sort and filter](#sort-and-filter)) |
 | `f` | fire a show; `Esc` ends a running one |
 | `q` (or `Ctrl-C`) | quit; `Ctrl-Z` puts the view aside and `fg` brings it back |
@@ -163,14 +165,19 @@ click on the title), where the votes also show the date. A scrolled list holds i
 
 ### Sort and filter
 
-On the whole screen (`v`) the latest votes have column titles. `s` or a click on a title sorts by that
-column, `r` or a second click reverses the order; equal ones stay newest first.
+On the whole screen (`v`) the latest votes have column titles. `←` and `→` choose a column, `s` sorts by it and
+`s` again (or `r`) reverses the order; a click on a title sorts too. Equal ones stay newest first.
+
+`=` keeps only the votes with the value under the cursor in the chosen column: everything from this
+voter, on this proposal or of this day. It adds up over the columns, and `=` again takes it back.
 
 `/` filters while you type. A vote must match every word:
 
 - `yes`, `no`, `abstain`, `return`: the vote (`no` never matches a part of a name)
 - `evonode` (`evo`, `x4`), `masternode` (`mn`, `x1`): the node type
 - anything else: a part of the date (`12-24`), the voter or the proposal (its name or hash)
+- `voter:0bbf` looks into one column only, `vote=no` for its whole value; with a chosen column `/`
+  starts with its name
 
 For example `no evo orchard` leaves the No votes of evonodes on proposals with "orchard" in the name.
 `Enter` keeps the filter, `Esc` clears it. Sort and filter stay when you leave the list and come back;
