@@ -660,7 +660,8 @@ class State:
         self.events = deque(maxlen=300)
         self.tempo = {}       # hash -> (y1, n1, y6, n6, last_vote_time)
         self.tempo_tot = None
-        self.trend = {}       # hash -> absY rebuilt from vote times over the last TREND_H hours
+        self.moves = {}       # hash -> [(time, change of absY)...], oldest first; they add up to absY, see set_moves()
+        self.trend = {}       # hash -> absY rebuilt from them over the last TREND_H hours
         self.votes = {}       # hash -> every current funding vote, oldest first: (time, outcome, weight, voter, vote hash)
         self.nodes = None     # enabled (masternodes, evonodes)
         self.recent = []      # (time, hash, outcome, weight, vote hash, voter) of every current vote, newest first,
@@ -1653,7 +1654,6 @@ def scan_tempo(rpc, st, rows):
         scan_ok.add(r["hash"])
         y1 = n1 = y6 = n6 = 0
         last = 0
-        signed_votes = []
         full = []
         for vk, v in votes.items():
             f = str(v).split(":")
@@ -1670,8 +1670,6 @@ def scan_tempo(rpc, st, rows):
             b = int((now - t) // RATE_BUCKET_S)
             if 0 <= b < RATE_BUCKETS:
                 rate[RATE_BUCKETS - 1 - b] += w
-            if f[2] in ("yes", "no"):
-                signed_votes.append((t, w if f[2] == "yes" else -w))
             age = now - t
             if age <= 3600:
                 c1 += 1
@@ -1683,8 +1681,6 @@ def scan_tempo(rpc, st, rows):
                 n6 += w if f[2] == "no" else 0
         st.tempo[r["hash"]] = (y1, n1, y6, n6, last)
         st.votes[r["hash"]] = sorted(full)
-        ends = [now - TREND_H * 3600 * (1 - k / float(TREND_N - 1)) for k in range(TREND_N)]
-        st.trend[r["hash"]] = [sum(w for t, w in signed_votes if t <= e) for e in ends]
         ty1 += y1
         tn1 += n1
         ty6 += y6
@@ -1694,6 +1690,7 @@ def scan_tempo(rpc, st, rows):
     st.tempo_tot = (c1, ty1, tn1, c6, ty6, tn6)
     st.scan_ok = scan_ok
     st.recent = sorted(recent + list(st.returns) + lost_lines(st), reverse=True)
+    set_moves(st, now)
     # first-seen time drives the fade; votes already there at start are not "new"
     st.seen = {e[4]: st.seen.get(e[4], now if st.scanned else 0.0) for e in st.recent}
     st.scanned = True
@@ -1744,6 +1741,49 @@ def open_history(st, args):
                        "props": {str(k): (int(y), int(n), int(a), int(b), clean(str(name))) for k, (y, n, a, b, name) in d["props"].items()}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         st.last_run = None
+
+
+def timelines(st, votes):
+    """What single votes did to absY: {(voter, proposal): [(time, change)...]} from {hash: (time, proposal, outcome, weight, voter)}.
+
+    A node's newer vote replaces the older one, and a lost vote (st.lost) is taken back at the time that was seen.
+    """
+    by = {}
+    for key, (t, p, outcome, w, voter) in votes.items():
+        by.setdefault((voter, p), []).append((t, key, {"yes": w, "no": -w}.get(outcome, 0)))
+    out = {}
+    for pair, each in by.items():
+        each.sort()
+        was, line = 0, []
+        for i, (t, key, value) in enumerate(each):
+            line.append((t, value - was))
+            was = value
+            if key in st.lost:
+                seen = max(t, st.lost[key][0])
+                line.append((min(seen, each[i + 1][0]) if i + 1 < len(each) else seen, -value))
+                was = 0
+        out[pair] = line
+    return out
+
+
+def set_moves(st, now):
+    """Work out how absY of the scanned proposals moved, from every vote known: the current, the replaced and the lost ones."""
+    names = {short_hash(h): h for h in st.scan_ok}
+    votes = {k: v for k, v in st.old_votes.items() if v[1] in names}
+    stands = {}
+    for t, h, outcome, w, vk, voter in (v for v in st.recent if v[2] not in NOT_VOTES):
+        if h in st.scan_ok:
+            key, p, who = short_hash(vk), short_hash(h), short_hash(voter)
+            votes[key] = (t, p, outcome, w, who)
+            stands[who, p] = {"yes": w, "no": -w}.get(outcome, 0)
+    moves = {h: [] for h in st.scan_ok}
+    for (voter, p), line in timelines(st, votes).items():
+        rest = stands.get((voter, p), 0) - sum(d for _, d in line)          # gone, but not explained yet
+        moves[names[p]] += [(min(t, now), d) for t, d in line + ([(now, rest)] if rest else []) if d]
+    ends = [now - TREND_H * 3600 * (1 - k / float(TREND_N - 1)) for k in range(TREND_N)]
+    for h, line in moves.items():
+        st.moves[h] = sorted(line)
+        st.trend[h] = [sum(d for t, d in line if t <= e) for e in ends]
 
 
 def lost_lines(st):
@@ -1819,6 +1859,7 @@ def find_lost(rpc, st, now):
         home = {short_hash(k): v["votingaddress"] for k, v in st.node_info.items()}
     if new or back:
         st.recent = sorted([v for v in st.recent if v[2] != "LOST"] + lost_lines(st), reverse=True)
+        set_moves(st, now)
     for voter in sorted({v for v, _ in there}):
         if home.get(voter) and st.voting.get(voter) != home[voter]:
             st.voting[voter] = home[voter]
@@ -1966,16 +2007,6 @@ def enough(groups, part):
     return None
 
 
-def absy_at(votes, t):
-    """absY at a time from [(time, voter, signed weight)...] in order of time: the newest vote of each node counts."""
-    last = {}
-    for when, voter, w in votes:
-        if when > t:
-            break
-        last[voter] = w
-    return sum(last.values())
-
-
 def forecast(st, snap, r, cut_t, now):
     """How comparable proposals moved from this point before a cutoff to the cutoff: their sorted changes of absY and the
     number of cycles they come from. Comparable: new ones for a proposal that has not seen a cutoff yet, else those
@@ -1990,15 +2021,15 @@ def forecast(st, snap, r, cut_t, now):
     month = snap["cycle"] * TARGET_SPACING
     left, new = cut_t - now, r["created"] > max(st.cuts.values())
     by = {}
-    for t, h, outcome, w, voter in sorted(st.old_votes.values()):
-        by.setdefault(h, []).append((t, voter, {"yes": w, "no": -w}.get(outcome, 0)))
+    for (_, h), line in timelines(st, st.old_votes).items():
+        by.setdefault(h, []).extend(line)
     moves, cycles = [], set()
     for height, c in st.cuts.items():
-        for h, votes in by.items():
+        for h, line in by.items():
             created, _, end = st.old_props.get(h, (0, 0, 0))
             if not created or created > c or end + SB_FUDGE < c or (created > c - month) != new:
                 continue
-            moves.append(absy_at(votes, c) - absy_at(votes, c - left))
+            moves.append(sum(d for t, d in line if c - left < t <= c))
             cycles.add(height)
     st.wcache[key] = ((st.tempo_at, snap["h"]), (sorted(moves), len(cycles)))
     return st.wcache[key][1]
@@ -2683,13 +2714,18 @@ def vote_sum(votes, outcome, since=0):
     return sum(w for t, o, w, _, _ in votes if o == outcome and t >= since)
 
 
-def absy_series(votes, t0, t1, n):
-    """absY at the ends of n equal steps from t0 to t1, rebuilt from the times of the current votes."""
+def moved(moves, since):
+    """The change of absY from then until now."""
+    return sum(d for t, d in moves if t >= since)
+
+
+def absy_series(moves, t0, t1, n):
+    """absY at the ends of n equal steps from t0 to t1."""
     out, k, total = [], 0, 0
     for i in range(n):
         end = t0 + (t1 - t0) * (i + 1) / float(n)
-        while k < len(votes) and (votes[k][0] <= end or i == n - 1):
-            total += {"yes": votes[k][2], "no": -votes[k][2]}.get(votes[k][1], 0)
+        while k < len(moves) and (moves[k][0] <= end or i == n - 1):
+            total += moves[k][1]
             k += 1
         out.append(total)
     return out
@@ -2829,11 +2865,17 @@ def details(st, snap, r, args, paint, W, room, base):
                                           "%d%% of yes and no is yes" % (100 * r["yes"] // cast) if cast else "")]
     cols = [(nm, vote_sum(votes, "yes", now - sec), vote_sum(votes, "no", now - sec)) for nm, sec in PERIODS]
     cols.append(("all", vote_sum(votes, "yes"), vote_sum(votes, "no")))
+    steps = st.moves.get(r["hash"], [])
+    change = [moved(steps, now - sec) for _, sec in PERIODS] + [moved(steps, 0)]
+    dropped = [d - (c[1] - c[2]) for c, d in zip(cols, change)]             # what older votes counted that were replaced or lost since
     line = lambda label, vals: "  %-11s" % label + "".join("%6s" % v for v in vals)
     gain = [paint(line("CAST IN", [c[0] for c in cols]), "b"),
             paint(line("yes", [c[1] or "·" for c in cols]), "green"), paint(line("no", [c[2] or "·" for c in cols]), "red"),
-            line("absY", [signed(c[1] - c[2]) for c in cols])]
+            line("absY", [signed(d) for d in change])]
+    if any(dropped):
+        gain.insert(3, paint(line("dropped", [signed(d) for d in dropped]), "yellow"))
     if W >= 128:
+        table += [""] * (len(gain) - len(table))
         table = [a + " " * max(1, 69 - len(plain(a))) + "│" + b for a, b in zip(table, gain)]
     else:
         table = table + [""] + gain
@@ -2843,10 +2885,10 @@ def details(st, snap, r, args, paint, W, room, base):
     facts = []
     if votes:
         days = {}
-        for t, o, w, _, _ in votes:
-            days[day(t)] = days.get(day(t), 0) + {"yes": w, "no": -w}.get(o, 0)
-        best = max(days, key=lambda d: (days[d], d))
-        if days[best] > 0:
+        for t, d in steps:
+            days[day(t)] = days.get(day(t), 0) + d
+        best = max(days, key=lambda d: (days[d], d)) if days else ""
+        if days.get(best, 0) > 0:
             facts.append("best day %s: %+d" % (best[5:], days[best]))
         for o in ("yes", "no"):
             t = max([v[0] for v in votes if v[1] == o] or [0])
@@ -2854,7 +2896,7 @@ def details(st, snap, r, args, paint, W, room, base):
     span = min(7 * 86400.0, now - born)
     pace = []
     if votes and span >= 86400:
-        per_day = (vote_sum(votes, "yes", now - span) - vote_sum(votes, "no", now - span)) / (span / 86400)
+        per_day = moved(steps, now - span) / (span / 86400)
         facts.insert(0, "pace %+.1f absY a day over the last %d days" % (per_day, round(span / 86400)) if span >= 172800
                      else "pace %+.1f absY a day since it was submitted" % per_day)
         cut = snap["win"] if snap["win"] > snap["h"] else snap["win"] + snap["cycle"]       # the next cutoff that can still count
@@ -2907,8 +2949,8 @@ def details(st, snap, r, args, paint, W, room, base):
     body = head + [""] + info + [""] + table + facts
     if show_chart:
         cw = max(10, W - 10)
-        vals = absy_series(votes, born, now, cw)
-        body += ["", paint("ABSY SINCE IT WAS SUBMITTED", "b") + paint("  (rebuilt from the times of the current votes; line = threshold %d)" % thr, "dim")]
+        vals = absy_series(steps, born, now, cw)
+        body += ["", paint("ABSY SINCE IT WAS SUBMITTED", "b") + paint("  (rebuilt from the times of the votes; line = threshold %d)" % thr, "dim")]
         thr_s = (EPIC["thr"],) if epic else ("yellow",)
         for level, at_thr, cells in absy_chart(vals, thr, 4 + tall):
             label = str(thr) if at_thr else ("0" if level == 1 else "")

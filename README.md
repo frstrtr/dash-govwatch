@@ -153,7 +153,9 @@ the amount of the proposal, and as `missed` when it has none. `unclear` means th
 proposals ask for the same amount to the same address and there are fewer such outputs. A missed
 payment is not made up later: each superblock decides for itself. Dates with `~` are estimates.
 
-The history and the periods are rebuilt from the times of the current votes: when a node votes
+The history, the pace and the `absY` line of the periods count every vote that govwatch knows, also those that were
+replaced by a newer one or [lost](#changes-and-latest-votes); `dropped` is what these did to absY. Without a
+history file it knows only the current votes and what it saw since the start: when a node votes
 again, the node keeps only its newest vote, so the earlier one disappears from the past as well.
 
 ### Voters
@@ -328,7 +330,7 @@ the script, so `pyzmq` is not needed.
 | `1h y/n`, `6h y/n` | weighted yes / no votes cast in the last 1 h / 6 h (scanned every 5 min, and right after a vote) |
 | `status` | `FUND` above the threshold and fits the budget · `nobudget` above the threshold, budget used up · `short N` N more absY needed · `later` payment window starts after the next superblock · `ended` window ended before it · `IN-TRIG` / `not-in-T` named / not named in the leading superblock trigger |
 | bar | absY against the funding threshold (the `┃` mark) |
-| `48h Δ trend` | absY change over the last 48 h and its shape, rebuilt from the times of the current votes |
+| `48h Δ trend` | absY change over the last 48 h and its shape, with the votes that were replaced or lost (see [Proposal details](#proposal-details)) |
 
 How the status is computed follows Dash Core: the threshold is one tenth of the
 weighted count of enabled masternodes (evonodes weigh 4); proposals at or above
