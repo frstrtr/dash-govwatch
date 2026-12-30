@@ -113,6 +113,7 @@ The lines at the bottom of the screen show the keys that work right now; they ch
 | `←` / `→` | in the proposal table and in the votes and blocks on the whole screen: choose a column |
 | `s` / `r` | there: sort by the chosen column (again: reverse) / reverse the order; without a chosen column `s` takes the next one; a click on a column title sorts as well |
 | `=` | there: only the rows with the value under the cursor in the chosen column; the same again takes it back |
+| `g` / `G` | in the recent blocks and the superblocks, also on the page of one: the older / newer block of the same pool, among those listed; elsewhere the same as `Home` / `End` |
 | `/` | there: type a filter (see [Sort and filter](#sort-and-filter) and [the proposals](#sort-and-filter-the-proposals)) |
 | `a` | clear the alerts (see [Alerts](#alerts)) |
 | `h` (`?`) | hide or show the lines with the keys |

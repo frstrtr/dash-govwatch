@@ -572,6 +572,40 @@ class Blocks(Case):
         v.st.vsort = ("pool-gap", False)
         self.assertEqual([bool(b[5]["again"]) for b in v.votes()], [True] * 8 + [False] * 4)
 
+    def test_to_the_block_before_of_the_same_pool(self):
+        """Every fourth block is of the same pool: 20500, 20496, 20492."""
+        v = self.view().feed(b"b")
+        self.fill(v, "blocks")
+        at = lambda: next(b[1] for b in v.votes() if b[4] == v.st.vsel)
+        self.assertTrue(any("older/newer block of this pool" in x for x in v.screen()))
+        for key, height in ((b"g", 20496), (b"g", 20492), (b"g", 20492), (b"G", 20496), (b"G", 20500), (b"G", 20500)):
+            v.feed(key)
+            self.assertEqual(at(), height)
+        v.feed(b"s")                                             # another order: still the block before in time
+        v.feed(b"g")
+        self.assertEqual(at() % 4, 0)
+        v.feed(b"\x1b[H")
+        first = at()
+        v.feed(b"\r")
+        v.feed(b"g")                                             # on the page of a block as well
+        self.assertEqual((at(), v.st.vdetail), (first - 4, True))
+        self.assertTrue(any("block %s" % g.num(first - 4) in x for x in v.screen()))
+        v.st.btop = 3                                            # it was scrolled down: the other one starts at its top
+        self.assertTrue(g.same_pool(v.st, False))
+        self.assertEqual((at(), v.st.btop), (first, 0))
+
+    def test_g_is_home_elsewhere(self):
+        v = self.view().feed(b"\x1b[B\x1b[B")
+        v.feed(b"G")
+        last = v.st.highlight
+        v.feed(b"g")
+        self.assertNotEqual(v.st.highlight, last)
+        self.assertEqual(v.st.highlight, v.snap["rows"][0]["hash"])
+        v.feed(b"b")
+        self.fill(v, "blocks")
+        v.feed(b"/g")                                            # typed, it goes into the filter
+        self.assertEqual(v.st.vfilter, "g")
+
     def test_a_replaced_block_is_read_again(self):
         v = self.view().feed(b"b")
         self.fill(v, "blocks")

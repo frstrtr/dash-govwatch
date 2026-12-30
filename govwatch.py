@@ -2074,7 +2074,7 @@ KEY_SEQ = {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down", b"[5~": "pgup
            b"[H": "home", b"OH": "home", b"[1~": "home", b"[7~": "home",
            b"[F": "end", b"OF": "end", b"[4~": "end", b"[8~": "end", b"[Z": "backtab",
            b"[D": "left", b"OD": "left", b"[C": "right", b"OC": "right"}
-KEY_CHR = {b"k": "up", b"j": "down", b"g": "home", b"G": "end", b"f": "fire", b"F": "fire",
+KEY_CHR = {b"k": "up", b"j": "down", b"g": "older", b"G": "newer", b"f": "fire", b"F": "fire",
            b"\r": "open", b"\n": "open", b" ": "space", b"q": "quit", b"Q": "quit", b"\t": "tab",
            b"c": "changes", b"C": "changes", b"v": "votes", b"V": "votes",
            b"b": "blocks", b"B": "superblocks",
@@ -2420,6 +2420,22 @@ def move_vote(st, key, step=0):
     return new != cur
 
 
+def same_pool(st, older):
+    """Go to the block before (or after) of the same pool, among the blocks listed. True when there is one."""
+    if st.vsel is None:
+        move_vote(st, None)
+    items = votes_shown(st)
+    b = next((x for x in items if x[4] == st.vsel), st.vitem)
+    if b is None:
+        return False
+    near = [x for x in items if x[2] == b[2] and (x[1] < b[1] if older else x[1] > b[1])]
+    if not near:
+        return False
+    st.vitem = (max if older else min)(near, key=lambda x: x[1])
+    st.vsel, st.btop = st.vitem[4], 0
+    return True
+
+
 def vote_detail_key(st, k, now):
     """Keys in the details of a vote or block: up and down go to the next one, Enter, Esc or a click go back.
     A block scrolls with the wheel, PgUp, PgDn, Home and End: its transactions can be many."""
@@ -2454,6 +2470,10 @@ def vote_detail_key(st, k, now):
 
 def handle_key(st, rows, k, now):
     """One key or mouse event. True when the screen has to change."""
+    if k in ("older", "newer"):                          # g and G
+        if st.expand in ("blocks", "superblocks"):
+            return same_pool(st, k == "older")
+        k = "home" if k == "older" else "end"
     if k == "seen":
         had, st.alerts = bool(st.alerts), []
         return had
@@ -3067,17 +3087,18 @@ def key_help(st, args):
     back = [("Enter/Esc", "back")]
     move, ends = [("PgUp/PgDn", "page")], [("Home/End", "first/last")]
     lists = [("c", "changes"), ("v", "all votes"), ("b", "blocks"), ("B", "superblocks")]
+    pool = ("g/G", "older/newer block of this pool")
     if st.typing:
         return [("Enter", "keep the filter"), ("Esc", "clear it"), ("Backspace", "delete"), ("Ctrl-U", "empty"), ("↑/↓", "select")]
     if st.vdetail:
         out = [("↑/↓", "other votes")] + back + move + ends + lists
         if sheet(st) != "votes":
-            out = [("↑/↓", "other blocks"), ("PgUp/PgDn", "scroll")] + back + [("Home/End", "top/bottom")] + lists
+            out = [("↑/↓", "other blocks"), pool, ("PgUp/PgDn", "scroll")] + back + [("Home/End", "top/bottom")] + lists
     elif st.expand in SHEETS:
         noun, letter = ("vote", "v") if st.expand == "votes" else ("block", "b" if st.expand == "blocks" else "B")
         others = [x for x in lists if x[0] != letter]
         only = [("=", "only this %s" % ("day" if st.vcol == "time" else st.vcol))] if st.vcol else []
-        out = [("↑/↓", "select"), ("Enter", "open the " + noun), ("←/→", "column"), ("s", "sort by it" if st.vcol else "sort by the next column"),
+        out = [("↑/↓", "select"), ("Enter", "open the " + noun)] + ([pool] if noun == "block" else []) + [("←/→", "column"), ("s", "sort by it" if st.vcol else "sort by the next column"),
                ("r", "reverse")] + only + [("/", "change the filter" if st.vfilter else "filter")]
         out += ([("Esc", "clear the filter"), (letter, "back")] if st.vfilter else [("Esc/" + letter, "back")]) + others + [("Tab", "next list")] + move + ends
     elif st.expand:
