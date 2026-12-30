@@ -284,6 +284,44 @@ class LostVotes(Case):
         self.assertFalse(any("VOTES LOST" in x for x in v.changes()))
         self.assertEqual(self.written("lost"), [])
 
+    def test_trend_and_history_add_up_to_absy(self):
+        """bridge: 44 yes - 4 no = 40. Node 100 takes its no along (+1), 101 turns from no to yes (+2), evonode 211 votes yes (+4)."""
+        h = self.ids["bridge"]
+        v = self.session("--highlight", h[:8])
+        for votes in self.node.votes.values():                  # all of it four days old
+            for i, (what, t) in votes.items():
+                votes[i] = (what, t - 4 * 86400)
+        self.node.proposals[h]["CreationTime"] = self.node.now - 20 * 86400
+        v.keep()
+        move = lambda: v.st.trend[h][-1] - v.st.trend[h][0]
+        self.assertEqual((v.row("example-bridge")["abs"], move()), (40, 0))
+        self.node.leave(100)
+        self.node.vote(h, "yes", [101], ago=60)
+        self.node.vote(h, "yes", [211], ago=30)
+        v.keep()
+        self.assertEqual((v.row("example-bridge")["abs"], move()), (47, 7))
+        self.assertEqual(self.node.votes[self.ids["library"]].get(100), None)
+        self.assertEqual(v.st.trend[self.ids["library"]][-1] - v.st.trend[self.ids["library"]][0], 1)
+        again = self.session("--highlight", h[:8])              # from the file
+        again.keep()
+        for x in (v, again):
+            for r in x.snap["rows"]:
+                self.assertEqual(sum(d for _, d in x.st.moves[r["hash"]]), r["abs"], r["name"])
+                self.assertEqual(x.st.trend[r["hash"]][-1], r["abs"], r["name"])
+                self.assertEqual(g.absy_series(x.st.moves[r["hash"]], self.node.now - 9 * 86400, time.time(), 40)[-1], r["abs"], r["name"])
+            self.assertEqual(x.st.trend[h][0], 40)
+            x.feed(b"\r")
+            text = "\n".join(x.screen())
+            self.assertRegex(text, r"dropped +\+2 +\+2 +\+2 +\+2")               # 1 lost, 1 replaced: 5 yes and 2 more make 7
+            self.assertRegex(text, r"absY +\+7 +\+7 +\+7 +\+7")
+
+    def test_a_vote_lost_and_cast_again(self):
+        """The loss is seen after the new vote was cast: it must not count twice in between."""
+        v = self.session()
+        v.st.lost = {"a": (500, "key")}
+        votes = {"a": (100, "p", "yes", 4, "n"), "b": (300, "p", "yes", 4, "n"), "c": (400, "p", "no", 4, "n")}
+        self.assertEqual(g.timelines(v.st, votes), {("n", "p"): [(100, 4), (300, -4), (300, 4), (400, -8)]})
+
     def test_votes_that_come_back(self):
         v = self.session()
         v.keep()
