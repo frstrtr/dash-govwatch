@@ -277,7 +277,8 @@ Both sort and filter like the votes. The columns take numbers too: `gap>10` and 
 
 - hash, difficulty, ChainLock and size
 - its payouts: what the coinbase pays to the miner, the masternode, the Platform credit pool and, at a
-  superblock, to each proposal, by name while it is still listed
+  superblock, to each proposal, by name while it is still listed; in a p2pool or c2pool block also the
+  P2Pool donation and the share chain reference, which pays nothing
 - its transactions: txid, kind (payment, CoinJoin mixing, quorum commitment, Platform deposit or
   withdrawal, node registration or update), bytes, inputs, outputs, DASH out, fee and InstantSend
 

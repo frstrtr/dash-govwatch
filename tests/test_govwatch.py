@@ -622,6 +622,19 @@ class Blocks(Case):
         self.assertRegex(text, r"XexampleMiner0 +miner")
         self.assertIn("1 TRANSACTIONS  1 coinbase", text)
 
+    def test_payouts_of_a_p2pool_block(self):
+        v = self.view().feed(b"b")
+        self.fill(v, "blocks")
+        v.feed(b"/pool:c2pool\r\r")
+        b = v.votes()[0]
+        v.st.txs[b[4]] = g.read_txs(self.node, b[4])
+        text = "\n".join(v.screen())
+        for line in (r"0\.45098765 +- +Platform credit pool", r"0\.00000001 +XexampleDonation +P2Pool donation", r"0\.00000000 +- +share chain reference \(p2pool\)",
+                     r"0\.00000000 +- +data, no payout", r"XexampleMiner1 +miner", r"XexampleMasternode +masternode "):
+            self.assertRegex(text, line)
+        self.assertEqual(text.count("Platform credit pool"), 1)
+        self.assertEqual([g.output_kind(x) for x in ("6a28" + "00" * 39, "76a914" + "00" * 20 + "88ac", "")], ["data, no payout", "", ""])
+
 
 class MinerNames(unittest.TestCase):
     def test_tags_among_random_bytes(self):
