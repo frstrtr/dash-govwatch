@@ -45,6 +45,7 @@ class View:
         self.st = g.State()
         self.st.start, self.st.keys, self.st.mouse = time.time(), True, True
         self.size(157, 54)
+        g.open_history(self.st, self.args)
         self.poll()
         g.find_home(self.st, self.snap["rows"], self.args.highlight)
         self.scan()
@@ -58,6 +59,26 @@ class View:
 
     def scan(self):
         g.scan_tempo(self.node, self.st, self.snap["rows"])
+
+    def keep(self):
+        """A refresh with a scan, as the program does it."""
+        self.poll()
+        self.scan()
+        return g.keep_history(self.node, self.st, self.snap)
+
+    def start(self):
+        """The first refresh of a session in a terminal."""
+        self.keep()
+        g.since_last_run(self.st, self.snap, 0)
+        g.keep_last_run(self.st, self.snap)
+        return self
+
+    def changes(self):
+        return [e[1] for e in self.st.events]
+
+    def lost(self):
+        """{(proposal, outcome, why)} of the LOST lines."""
+        return sorted((self.st.names[v[1]].replace("example-", ""), v[6], v[7]) for v in self.st.recent if v[2] == "LOST")
 
     def raw(self):
         with mock.patch.dict(os.environ, COLUMNS=str(self.columns), LINES=str(self.lines)):
@@ -197,6 +218,162 @@ class Rules(Case):
         self.assertEqual(v.snap["sb"], 22000)
         self.assertTrue(any("SUPERBLOCK 21,000 mined" in e[1] for e in v.st.events))
         self.assertTrue(all(r["drun"] == 0 for r in v.snap["rows"]))
+
+
+class LostVotes(Case):
+    """Node 100 votes no on library and bridge, node 10 yes on garden, library, lamp and the twins and abstain on past."""
+
+    NODE_10 = [("garden", "yes"), ("lamp", "yes"), ("library", "yes"), ("past", "abstain"), ("twin-a", "yes"), ("twin-b", "yes")]
+
+    def setUp(self):
+        super().setUp()
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = os.path.join(d.name, "votes.jsonl")
+
+    def session(self, *options):
+        return self.view("--history", self.path, *options)
+
+    def written(self, kind):
+        with open(self.path) as f:
+            return [d for d in map(json.loads, f) if d[0] == kind]
+
+    def test_a_node_leaves_the_list(self):
+        v = self.session("--highlight", self.ids["bridge"][:8])
+        self.assertEqual(v.keep(), 231)
+        self.assertEqual(v.lost(), [])
+        self.node.leave(100)
+        self.assertEqual(v.keep(), 0)
+        self.assertEqual((v.row("example-library")["abs"], v.row("example-bridge")["abs"], v.snap["thr"]), (51, 41, 39))
+        self.assertEqual(v.lost(), [("bridge", "no", "left"), ("library", "no", "left")])
+        who = "masternode %s…-0" % fakenode.digest("node 100")[:8]
+        self.assertIn("VOTES LOST: %s left the list  (no on example-bridge; in all 2 votes: no 2)" % who, v.changes())
+        self.assertEqual([(d[2], len(d[4])) for d in self.written("lost")], [("left", 2)])
+        v.keep()
+        self.assertEqual(sum("VOTES LOST" in x for x in v.changes()), 1)            # told once
+        self.assertEqual(len(self.written("lost")), 1)
+        self.assertOnScreen(v, "was no, node left the list")
+        v.feed(b"\r")
+        self.assertOnScreen(v, "lost and not cast again: no 1 (nodes: 1 left the list")
+
+    def test_another_voting_key(self):
+        v = self.session()
+        v.keep()
+        self.node.change_key(10, "XexampleNewKey")
+        v.keep()
+        self.assertEqual(v.lost(), [(p, o, "key") for p, o in self.NODE_10])
+        self.assertTrue(any("changed its voting key  (6 votes: yes 5, abstain 1)" in x for x in v.changes()), v.changes())
+        self.node.vote(self.ids["garden"], "yes", [10], ago=0)                      # it votes again with the new key
+        v.keep()
+        self.assertEqual(len(v.lost()), 6)                                          # that they were lost stays true
+        self.assertEqual(sum("VOTES LOST" in x for x in v.changes()), 1)
+        self.node.change_key(10, "XexampleThirdKey")
+        v.keep()
+        self.assertEqual(len(v.lost()), 7)
+        self.assertEqual({why for _, _, why in v.lost()}, {"key"})
+
+    def test_what_is_no_loss(self):
+        v = self.session()
+        v.keep()
+        self.node.status[100] = "POSE_BANNED"                                       # a ban keeps the votes
+        self.node.vote(self.ids["garden"], "no", [0], ago=0)                        # a new vote replaces the old one
+        self.node.broken.add(self.ids["library"])                                   # the node did not answer
+        del self.node.proposals[self.ids["lamp"]], self.node.votes[self.ids["lamp"]]                 # a proposal ran out
+        v.keep()
+        self.assertEqual(v.lost(), [])
+        self.assertFalse(any("VOTES LOST" in x for x in v.changes()))
+        self.assertEqual(self.written("lost"), [])
+
+    def test_votes_that_come_back(self):
+        v = self.session()
+        v.keep()
+        kept = {h: dict(x) for h, x in self.node.votes.items()}
+        self.node.drop_votes(10)                                                    # still listed, same key: a node that is loading its votes
+        v.keep()
+        self.assertEqual(v.lost(), [(p, o, "node") for p, o in self.NODE_10])
+        self.node.votes = kept
+        v.keep()
+        self.assertEqual(v.lost(), [])
+
+    def test_the_reason_waits_for_the_node_list(self):
+        v = self.session()
+        v.keep()
+        self.node.leave(100)
+        with mock.patch.object(self.node, "rpc_masternode", side_effect=fakenode.NodeError("made-up trouble")):
+            v.keep()
+        self.assertEqual(v.lost(), [])
+        v.keep()
+        self.assertEqual({why for _, _, why in v.lost()}, {"left"})
+
+    def test_many_nodes_in_one_line(self):
+        v = self.session()
+        v.keep()
+        for i in range(100, 104):
+            self.node.leave(i)
+        self.node.leave(50)
+        self.node.leave(51)
+        v.keep()                                                # 4 * 2 no, 2 * 2 yes
+        self.assertTrue(any("VOTES LOST: 6 nodes left the list  (12 votes: yes 4, no 8)" in x for x in v.changes()), v.changes())
+
+    def test_the_changes_since_the_last_run(self):
+        first = self.session("--highlight", self.ids["bridge"][:8]).start()
+        self.assertFalse(any("LAST RUN" in x for x in first.changes()))
+        self.node.now += 7200
+        self.node.leave(100)                                    # while the screen is closed the recorder sees it
+        self.node.status[101] = "POSE_BANNED"
+        with mock.patch.object(g.time, "time", return_value=time.time() + 3600):
+            self.session().keep()
+            self.node.vote(self.ids["lamp"], "yes", [60, 61], ago=3600)
+        with mock.patch.object(g.time, "time", return_value=time.time() + 7200):
+            v = self.session("--highlight", self.ids["bridge"][:8]).start()
+            told = v.changes()
+            self.assertRegex(told[-1], r"^SINCE THE LAST RUN, \d\d-\d\d \d\d:\d\d, .* ago: 2 votes cast, 2 of 1 node lost$")
+            self.assertEqual(told[-3], "-1N  example-bridge  → absY 41")            # then the --highlight proposal
+            self.assertIn("+2Y  example-lamp  → absY 41  PASSED the threshold 39", told)
+            self.assertIn("threshold 40 → 39", told)
+            self.assertIn("VOTES LOST", told[-2])               # first the losses, at the time the recorder saw them
+            self.assertAlmostEqual(v.st.events[-2][0], time.time() - 3600, delta=60)
+            self.assertTrue(any(x.startswith("PoSe-BANNED: 1 masternode") for x in told))
+            self.assertTrue(any(x.startswith("left the list: 1 masternode") for x in told))
+            self.assertFalse(any("proposal" in x for x in told))
+            self.assertOnScreen(v, "SINCE THE LAST RUN")
+            self.assertEqual(v.st.alerts, [])
+            again = self.session().start()
+            self.assertEqual(len(again.changes()), 1)
+            self.assertTrue(again.changes()[0].endswith("nothing changed"))
+
+    def test_a_damaged_or_foreign_file(self):
+        self.session().start()
+        for text in ("", "{", "[]", '{"t":1}', '{"t":1,"thr":2,"nodes":[],"props":{}}', '{"t":1,"thr":2,"nodes":{"a":1},"props":{}}'):
+            with self.subTest(text):
+                with open(self.path + ".last", "w") as f:
+                    f.write(text)
+                with open(self.path, "a") as f:
+                    f.write('["lost"]\n["lost",1,"other","x",["y"]]\n["lost",1,"left","x",["unknown"]]\n["key","x"]\n')
+                v = self.session().start()
+                self.assertEqual(v.changes(), [])
+                self.assertEqual(v.lost(), [])
+
+    def test_lost_votes_in_every_view(self):
+        self.session().start()
+        self.node.leave(100)
+        self.node.change_key(10, "XexampleNewKey")
+        for size in SIZES:
+            v = self.session("--highlight", self.ids["library"][:8]).start()
+            v.size(*size)
+            for keys in (b"", b"\r", b"\x1bc", b"\x1bv", b"/lost\r", b"\r", b"\x1b\x1bp", b"n"):
+                with self.subTest(size=size, keys=keys):
+                    v.feed(keys)
+                    v.screen()
+        v = self.session().start()
+        v.feed(b"v/lost\r")
+        self.assertEqual(len(v.votes()), 8)
+        v.feed(b"\r")
+        self.assertOnScreen(v, "Dash Core dropped")
+        groups = g.voters(v.st, v.row("example-library"), time.time())
+        self.assertEqual(sum(x[0] for x in groups["yes"]), 54)                      # 55 without node 10
+        self.assertEqual(sum(x[0] for x in groups["no"]), 4)
+        self.assertNotIn("XexampleNewKey", [x[1] for x in groups["silent"]])        # a lost vote is no sign of an active node
 
 
 class Alerts(Case):
@@ -537,6 +714,31 @@ class Program(unittest.TestCase):
             r = self.run_once("--record", "--history", path)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("%d new votes, 231 in all" % new, r.stdout)
+        self.assertFalse(os.path.exists(path + ".last"))        # only a session in a terminal leaves that
+
+    def test_two_sessions_with_a_history(self):
+        path = os.path.join(self.dir, "votes.jsonl")
+        for mode, text in (("ok", "example-garden"), ("left", "SINCE THE LAST RUN")):
+            self.mode(mode)
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.execvpe(self.command[0], self.command + ["--no-anim", "--history", path], self.env)
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 54, 157, 0, 0))
+            out, end = bytearray(), time.time() + 30
+            with contextlib.suppress(OSError):
+                while time.time() < end:
+                    if select.select([fd], [], [], 0.1)[0]:
+                        out.extend(os.read(fd, 65536))
+                    if text.encode() in out and b"scanned" in out:
+                        os.write(fd, b"q")
+            self.assertEqual(os.waitpid(pid, 0)[1], 0)
+            os.close(fd)
+            shown = out.decode("utf-8", "replace")
+            self.assertIn(text, shown)
+            self.assertNotIn("Traceback", shown)
+            self.assertTrue(os.path.exists(path + ".last"))
+        self.assertIn("0 votes cast, 8 of 2 nodes lost", shown)
+        self.assertIn("changed its voting key", shown)
 
     def test_a_session_in_a_terminal(self):
         pid, fd = pty.fork()

@@ -2,7 +2,8 @@
 """Takes the place of dash-cli: answers from the made-up node in fakenode.py.
 
 FAKE_LOG   a file that gets every command, one a line
-FAKE_MODE  a file with one word: ok, error, nothing, half (an answer that breaks off), slow (three seconds late)
+FAKE_MODE  a file with one word: ok, error, nothing, half (an answer that breaks off), slow (three seconds late),
+           left (node 100 is gone, node 10 has another voting key)
 """
 import json
 import os
@@ -24,7 +25,11 @@ if mode == "error":
 if mode == "nothing":
     sys.exit(0)
 try:
-    answer = fakenode.example(float(os.environ["FAKE_NOW"]))[0](*args)
+    node = fakenode.example(float(os.environ["FAKE_NOW"]))[0]
+    if mode == "left":
+        node.leave(100)
+        node.change_key(10, "XexampleNewKey")
+    answer = node(*args)
 except fakenode.NodeError as e:
     sys.exit("error code: -1\nerror message:\n%s" % e)
 text = answer if isinstance(answer, str) else json.dumps(answer, indent=2)

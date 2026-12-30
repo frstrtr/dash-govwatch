@@ -35,6 +35,8 @@ class Node:
         self.proposals, self.votes, self.triggers, self.calls = {}, {}, {}, []
         self.paid = {}          # superblock -> [(address, DASH)]
         self.forks = {}         # height -> another hash, for a block that was replaced
+        self.keys = {}          # node -> its new voting address
+        self.broken = set()     # proposals whose votes can't be read
 
     # ---- what a test changes
     def propose(self, name, amount, first=21000, last=21000, address=None, hash=None, slack=0, created=None):
@@ -50,6 +52,20 @@ class Node:
     def vote(self, proposal, outcome, nodes, ago=86400):
         for i in nodes:
             self.votes[proposal][i] = (outcome, self.now - ago)
+
+    def drop_votes(self, i):
+        for votes in self.votes.values():
+            votes.pop(i, None)
+
+    def leave(self, i):
+        """Its collateral is spent: Dash Core drops the node and its votes."""
+        del self.status[i]
+        self.drop_votes(i)
+
+    def change_key(self, i, address):
+        """Another voting key: Dash Core drops the votes signed with the old one."""
+        self.keys[i] = address
+        self.drop_votes(i)
 
     # ---- the node itself
     @staticmethod
@@ -143,7 +159,7 @@ class Node:
             return {self.outpoint(i): s for i, s in self.status.items()}
         if what == "list" and how == "json":        # five nodes in a row share a voting address
             return {self.outpoint(i): {"proTxHash": digest("protx %d" % i), "type": "Evo" if i >= 200 else "Regular", "status": s,
-                                       "votingaddress": "XexampleVoter%02d" % (i // 5), "payee": "XexamplePayee%d" % i} for i, s in self.status.items()}
+                                       "votingaddress": self.keys.get(i, "XexampleVoter%02d" % (i // 5)), "payee": "XexamplePayee%d" % i} for i, s in self.status.items()}
         if what == "payments":
             return [{"height": self.height_of(how), "masternodes": [{"proTxHash": digest("protx 7"), "payees": [
                 {"address": "XexampleMasternode", "amount": 75012345}, {"address": "", "amount": 45098765}]}]}]
@@ -155,7 +171,9 @@ class Node:
         if what == "list":
             return {h: self.counted(h) for h in self.proposals} if rest[1] == "proposals" else self.triggers
         if what == "getcurrentvotes":
-            return {digest("vote %s %d %s" % (rest[0], i, v)): "%s:%d:%s:funding:%d" % (self.outpoint(i), t, v, self.weight(i))
+            if rest[0] in self.broken:
+                raise NodeError("made-up trouble")
+            return {digest("vote %s %d %s %d" % (rest[0], i, v, t)): "%s:%d:%s:funding:%d" % (self.outpoint(i), t, v, self.weight(i))
                     for i, (v, t) in self.votes[rest[0]].items()}
         raise NodeError("gobject " + what)
 
