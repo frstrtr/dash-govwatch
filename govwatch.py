@@ -477,6 +477,20 @@ def pool_of(tag):
     return (m.group(1) if m else tag).strip() or "untagged"
 
 
+P2POOL_DONATION = "76a91420cb5c22b1e4d5947e5c112c7696b51ad9af3c6188ac"
+
+
+def output_kind(script):
+    """What a coinbase output is by its script (hex) alone; "" for one that pays an address."""
+    if script == "6a":
+        return "Platform credit pool"
+    if script.startswith("6a28") and len(script) == 84:  # 32 bytes of hash and 8 of nonce, in every p2pool and c2pool block
+        return "share chain reference (p2pool), no payout"
+    if script.startswith("6a"):
+        return "data, no payout"
+    return "P2Pool donation" if script == P2POOL_DONATION else ""
+
+
 def read_block(rpc, height):
     """A block for the list: (time, height, pool, "", hash, the rest); the gaps come in block_items()."""
     bh = rpc("getblockhash", height)
@@ -486,10 +500,10 @@ def read_block(rpc, height):
     outs = []
     for o in tx["vout"]:
         spk = o.get("scriptPubKey", {})
-        outs.append((clean(spk.get("address") or (spk.get("addresses") or [""])[0]), float(o["value"])))
+        outs.append((clean(spk.get("address") or (spk.get("addresses") or [""])[0]), float(o["value"]), output_kind(spk.get("hex", ""))))
     tag = clean(coinbase_tag(tx["vin"][0].get("coinbase", "")))
     if not tag:
-        tag = "untagged, pays %s" % next((a for a, v in outs if a and v > 0), "nobody")
+        tag = "untagged, pays %s" % next((a for a, v, _ in outs if a and v > 0), "nobody")
     return (int(b["time"]), height, pool_of(tag), "", clean(b["hash"]),
             dict(miner=tag, txs=int(b["nTx"]), size=int(b["size"]), fees=int(fees["totalfee"]) / 1e8, subsidy=int(fees["subsidy"]) / 1e8, gap=0, again=None,
                  lock="yes" if b.get("chainlock") else "no", prev=clean(b.get("previousblockhash", "")), difficulty=float(b["difficulty"]), outs=outs))
@@ -499,7 +513,7 @@ def read_superblock(rpc, height):
     """The same with the money: what the coinbase pays above the block reward and the fees went to proposals."""
     b = read_block(rpc, height)
     d, budget = b[5], float(rpc("getsuperblockbudget", height))
-    sat = [int(round(v * 1e8)) for _, v in d["outs"]]
+    sat = [int(round(v * 1e8)) for _, v, _ in d["outs"]]
     paid = sum(sat) - int(round((d["subsidy"] + d["fees"]) * 1e8))
     part = [x for x in sat if x and x % 1000000 == 0]            # proposals ask for whole hundredths, rewards hardly ever are
     count = len(part) if sum(part) == paid else -1               # -1: can't tell which outputs they are
@@ -3491,16 +3505,16 @@ def block_details(st, snap, args, paint, W, room):
             names.setdefault((r["addr"], round(r["amount"], 8)), []).append(r["name"])
     txs, payees, protx = st.txs.get(b[4]) or (None, set(), "")
     out += ["", paint("  PAYOUTS: THE COINBASE HAS %d OUTPUTS" % len(outs), "b")]
-    for a, v in outs:
+    for a, v, kind in outs:
         sat = int(round(v * 1e8))
-        if big and sat and sat % 1000000 == 0 and d["count"] >= 0:
+        if kind:
+            who = kind
+        elif big and sat and sat % 1000000 == 0 and d["count"] >= 0:
             who = "proposal " + (" or ".join(names.get((a, round(v, 8)), [])) or "that is no longer listed")
-        elif not a:
-            who = "Platform credit pool"
         elif (a, sat) in payees:
             who = "masternode " + (protx if W >= 132 else protx[:12] + "…")
         else:
-            who = "miner" if payees else ""
+            who = "miner" if payees and a else ""
         out.append("  %16s  %-35s %s" % (num(v, 8), a or "-", who))
     out.append("")
     if txs is None:

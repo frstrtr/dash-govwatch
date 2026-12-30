@@ -12,6 +12,8 @@ BUDGET = 100.0
 SUBSIDY, MASTERNODE, CREDIT_POOL = 1.70123456, 0.75012345, 0.45098765     # rewards are hardly ever whole hundredths, proposals ask for those
 MINERS = ("/Example Pool/", "/ViaBTC/made-up/", "Mined by AntPool example", "")
 OWN = {20497: "/P2Pool-DASH/c2pool/"}       # blocks with a text of their own
+SCRIPTS = {"": "6a", "reference": "6a28" + "ab" * 40, "data": "6a04" + "cd" * 4}          # outputs without an address
+DONATION = ("XexampleDonation", "76a91420cb5c22b1e4d5947e5c112c7696b51ad9af3c6188ac")
 
 
 class NodeError(RuntimeError):
@@ -97,7 +99,9 @@ class Node:
         text = OWN.get(height, MINERS[height % 4])
         fees = height % 4 * 0.0001
         outs = [("XexampleMiner%d" % (height % 4), round(SUBSIDY + fees - MASTERNODE - CREDIT_POOL, 8)), ("XexampleMasternode", MASTERNODE), ("", CREDIT_POOL)] + self.paid.get(height, [])
-        put = lambda a, v: {"value": v, "scriptPubKey": {"address": a} if a else {"type": "nulldata"}}
+        if "P2Pool" in text:
+            outs += [(DONATION[0], 0.00000001), ("reference", 0.0), ("data", 0.0)]
+        put = lambda a, v: {"value": v, "scriptPubKey": {"type": "nulldata", "hex": SCRIPTS[a]} if a in SCRIPTS else {"address": a, "hex": DONATION[1] if a == DONATION[0] else "76a9"}}
         txs = [{"txid": digest("coinbase %d" % height), "type": 5, "size": 300, "vin": [{"coinbase": "03aabbcc" + text.encode().hex()}],
                 "vout": [put(*o) for o in outs], "instantlock_internal": False}]
         for n in range(height % 4):
