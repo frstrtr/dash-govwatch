@@ -261,17 +261,19 @@ pages of the voters go through the rows in the order shown. `Esc` clears the fil
 
 ### Blocks and superblocks
 
-`b` lists the recent blocks: height, time, gap to the block before, pool, transactions, size, fees,
-ChainLock and the text in the coinbase. `B` lists the last 36 superblocks: how many payments, the
-DASH paid, the budget, the share used and what was left, and the pool that mined them. The line under
-the title sums up what is listed: the share of each pool, the usual gap, or the money paid. Blocks
-mined by c2pool are purple, and so is its name in every view. A miner that leaves no text in the
-coinbase goes by the start and end of its payout address.
+`b` lists the recent blocks: height, time, gap to the block before, gap to the block before of the
+same pool (`-` when the list has none), pool, transactions, size, fees, ChainLock and the text in
+the coinbase. Filtered by a pool, the line above the columns tells how often that pool finds a
+block. `B` lists the last 36 superblocks: how many payments, the DASH paid, the budget, the share
+used and what was left, and the pool that mined them. The line under the title sums up what is
+listed: the share of each pool, the usual gap, or the money paid. Blocks mined by c2pool are purple,
+and so is its name in every view. A miner that leaves no text in the coinbase goes by the start and
+end of its payout address.
 
 ![The last superblocks](docs/screenshot-superblocks.png)
 
-Both sort and filter like the votes. The columns take numbers too: `gap>10` (minutes), `txs>50`,
-`size>20` (kB), `pool:viabtc`, `used<90`, `time>2026`. `Enter` opens a block:
+Both sort and filter like the votes. The columns take numbers too: `gap>10` and `pool-gap>60`
+(minutes), `txs>50`, `size>20` (kB), `pool:viabtc`, `used<90`, `time>2026`. `Enter` opens a block:
 
 - hash, difficulty, ChainLock and size
 - its payouts: what the coinbase pays to the miner, the masternode, the Platform credit pool and, at a
