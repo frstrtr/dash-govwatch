@@ -136,6 +136,9 @@ WHEEL_STEP = 3        # list lines a wheel notch scrolls
 NODE_INFO_S = 600     # masternode list json (types, payments, PoSe score) is read again after this many seconds
 ACTIVE_DAYS = 45      # a node that voted on anything in this time is likely to vote again
 HISTORY = "~/.local/share/govwatch/votes.jsonl"
+NOT_VOTES = ("RETURN", "LOST")      # lines among the latest votes that are not a current vote
+LOST_WHY = {"left": ("left the list", "left the list"), "key": ("changed its voting key", "changed their voting keys"),
+            "node": ("is still on the list, but the vote is gone", "are still on the list, but the votes are gone")}
 CUTOFF_H = (168, 72, 24, 6, 1)      # hours before the cutoff that raise an alert
 FORECAST_MIN = 5      # fewer comparable proposals than this make no forecast
 NODE_FIELDS = ("proTxHash", "pospenaltyscore", "lastpaidblock", "lastpaidtime", "payee", "votingaddress")
@@ -661,7 +664,7 @@ class State:
         self.votes = {}       # hash -> every current funding vote, oldest first: (time, outcome, weight, voter, vote hash)
         self.nodes = None     # enabled (masternodes, evonodes)
         self.recent = []      # (time, hash, outcome, weight, vote hash, voter) of every current vote, newest first,
-                              # and the RETURNS among them
+                              # and the RETURN and LOST lines among them
         self.returns = deque(maxlen=500)  # (time seen, "", "RETURN", weight, key, outpoint, proposals it has votes on)
         self.tempo_at = 0.0
         self.bt = TARGET_SPACING      # average block time over the last 48 blocks
@@ -732,6 +735,12 @@ class State:
         self.old_votes = {}   # short vote hash -> (time, short proposal hash, outcome, weight, short voter), from that file
         self.old_props = {}   # short hash -> (created, start, end)
         self.cuts = {}        # height of a past trigger cutoff -> its time
+        self.lost = {}        # short hash of a vote that the node dropped -> (time seen, why: a key of LOST_WHY)
+        self.old_lost = []    # those that the history file knew at the start
+        self.voting = {}      # short outpoint of a voter -> its voting address when last seen
+        self.scan_ok = set()  # the proposals whose votes the last scan could read
+        self.last_run = None  # what the screen showed when it last ran: time, threshold, proposals and nodes
+        self.since = None     # its time, while the changes since then are in the list
         self.vone = False     # the list under the table shows only the votes on the selected proposal
         self.vauto = None     # the filter that the whole screen got from that
         self.typing = False   # the keys go into the filter
@@ -1306,6 +1315,23 @@ NODE_KINDS = (("returned", "RETURNED from a PoSe ban", ("green", "b")), ("banned
               ("registered", "new on the list", ("green",)), ("removed", "left the list", ("yellow",)))
 
 
+def read_nodes(rpc, st, now):
+    """Read type, addresses and payments of every node. False when that failed."""
+    st.node_info_at = now
+    try:
+        full = rpc("masternode", "list", "json")
+    except (RuntimeError, OSError):
+        return False
+    if not isinstance(full, dict) or not full:
+        return False
+    st.node_info = {}
+    for k, v in full.items():
+        if isinstance(v, dict):
+            st.mn_type[clean(k)] = "evonode" if str(v.get("type", "")).lower() == "evo" else "masternode"
+            st.node_info[clean(k)] = {f: clean(str(v.get(f, ""))) for f in NODE_FIELDS}
+    return True
+
+
 def node_changes(rpc, st, now):
     """Masternodes and evonodes that came back from a PoSe ban, got banned, joined or left the list: one event per kind.
 
@@ -1320,18 +1346,7 @@ def node_changes(rpc, st, now):
         return
     cur = {clean(k): str(v) for k, v in cur.items()}
     if any(k not in st.mn_type for k in cur) or now - st.node_info_at >= NODE_INFO_S:
-        st.node_info_at = now
-        try:
-            full = rpc("masternode", "list", "json")
-        except (RuntimeError, OSError):
-            full = None
-        if isinstance(full, dict):
-            st.node_info = {}
-        for k, v in (full if isinstance(full, dict) else {}).items():
-            if not isinstance(v, dict):
-                continue
-            st.mn_type[clean(k)] = "evonode" if str(v.get("type", "")).lower() == "evo" else "masternode"
-            st.node_info[clean(k)] = {f: clean(str(v.get(f, ""))) for f in NODE_FIELDS}
+        read_nodes(rpc, st, now)
         for k in cur:
             st.mn_type.setdefault(k, "node")             # not asked again
     old, st.mn_status = st.mn_status, cur
@@ -1339,40 +1354,57 @@ def node_changes(rpc, st, now):
     if all(t != "node" for t in st.mn_type.values()):
         st.nodes = tuple(enabled)
     if old is not None:
-        moved = {kind: [] for kind, _, _ in NODE_KINDS}
-        for k, s in cur.items():
-            was = old.get(k)
-            if was is None:
-                moved["registered"].append(k)
-            elif was != "ENABLED" and s == "ENABLED":
-                moved["returned"].append(k)
-            elif was == "ENABLED" and s != "ENABLED":
-                moved["banned"].append(k)
-        moved["removed"] = [k for k in old if k not in cur]
-        voted = {}
-        if any(moved.values()):
-            for votes in st.votes.values():
-                for v in votes:
-                    voted[v[3]] = voted.get(v[3], 0) + 1
-        for kind, word, style in NODE_KINDS:
-            ks = sorted(moved[kind], key=lambda k: (st.mn_type.get(k) != "evonode", k))
-            if not ks:
-                continue
-            count = ", ".join("%d %s%s" % (n, t, "s" if n > 1 else "") for t in ("evonode", "masternode", "node")
-                              for n in [sum(1 for k in ks if st.mn_type.get(k) == t)] if n)
-            each = []
-            for k in ks[:3]:
-                txid, _, idx = k.partition("-")
-                each.append("%s…-%s%s" % (txid[:8], idx, " votes on %d" % voted[k] if voted.get(k) else ""))
-            more = " +%d more" % (len(ks) - 3) if len(ks) > 3 else ""
-            if kind == "returned":       # the latest votes list shows them too, between the votes
-                back = [(now, "", "RETURN", 4 if st.mn_type.get(k) == "evonode" else 1, "return %s %d" % (k, now), k, voted.get(k, 0))
-                        for k in ks]
-                st.returns.extend(back)
-                st.recent = sorted(st.recent + back, reverse=True)
-            st.events.append((now, "%s: %s  (%s%s)  enabled now %s evonodes, %s masternodes"
-                              % (word, count, ", ".join(each), more, num(enabled[1]), num(enabled[0])), "", style))
+        node_events(st, old, now)
     st.mn_type = {k: t for k, t in st.mn_type.items() if k in cur}
+
+
+def node_events(st, old, now):
+    """One event per kind for what differs between the status of the nodes before (`old`) and now."""
+    cur = st.mn_status
+    enabled = [sum(1 for k, s in cur.items() if s == "ENABLED" and st.mn_type.get(k) == t) for t in ("masternode", "evonode")]
+    moved = {kind: [] for kind, _, _ in NODE_KINDS}
+    for k, s in cur.items():
+        was = old.get(k)
+        if was is None:
+            moved["registered"].append(k)
+        elif was != "ENABLED" and s == "ENABLED":
+            moved["returned"].append(k)
+        elif was == "ENABLED" and s != "ENABLED":
+            moved["banned"].append(k)
+    moved["removed"] = [k for k in old if k not in cur]
+    voted = {}
+    if any(moved.values()):
+        for votes in st.votes.values():
+            for v in votes:
+                voted[v[3]] = voted.get(v[3], 0) + 1
+    for kind, word, style in NODE_KINDS:
+        ks = sorted(moved[kind], key=lambda k: (st.mn_type.get(k) != "evonode", k))
+        if not ks:
+            continue
+        count = ", ".join("%d %s%s" % (n, t, "s" if n > 1 else "") for t in ("evonode", "masternode", "node")
+                          for n in [sum(1 for k in ks if st.mn_type.get(k) == t)] if n)
+        each = []
+        for k in ks[:3]:
+            txid, _, idx = k.partition("-")
+            each.append("%s…-%s%s" % (txid[:8], idx, " votes on %d" % voted[k] if voted.get(k) else ""))
+        more = " +%d more" % (len(ks) - 3) if len(ks) > 3 else ""
+        if kind == "returned":       # the latest votes list shows them too, between the votes
+            back = [(now, "", "RETURN", 4 if st.mn_type.get(k) == "evonode" else 1, "return %s %d" % (k, now), k, voted.get(k, 0))
+                    for k in ks]
+            st.returns.extend(back)
+            st.recent = sorted(st.recent + back, reverse=True)
+        st.events.append((now, "%s: %s  (%s%s)  enabled now %s evonodes, %s masternodes"
+                          % (word, count, ", ".join(each), more, num(enabled[1]), num(enabled[0])), "", style))
+
+
+def change_text(r, was, was_thr, thr):
+    """How the votes on a proposal moved from `was` (yes, no, abstain, absY); "" when they didn't."""
+    parts = ["%+d%s" % (dv, tag) for dv, tag in ((r["yes"] - was[0], "Y"), (r["no"] - was[1], "N"), (r["ab"] - was[2], "A")) if dv]
+    before, after = was[3] >= was_thr, r["abs"] >= thr
+    if not parts and before == after:
+        return ""
+    word = "" if before == after else ("  PASSED the threshold %d" if after else "  fell below the threshold %d") % thr
+    return "%s%s  → absY %d%s" % (" ".join(parts) + "  " if parts else "", r["name"], r["abs"], word)
 
 
 def poll(rpc, st):
@@ -1443,6 +1475,7 @@ def poll(rpc, st):
         st.hist.clear()
         st.pulse.clear()
         st.events.clear()
+        st.since = None
         st.prev = None
         st.prev_trig = {}
         st.start = now
@@ -1513,19 +1546,15 @@ def poll(rpc, st):
             if p0 is None:
                 st.events.append((now, "new proposal: %s (%s DASH)" % (r["name"], num(r["amount"], 2)), r["hash"]))
                 continue
-            parts = []
-            for dv, tag in ((r["yes"] - p0[0], "Y"), (r["no"] - p0[1], "N"), (r["ab"] - p0[2], "A")):
-                if dv:
-                    parts.append("%+d%s" % (dv, tag))
             before, after = p0[3] >= was_thr, r["abs"] >= thr
             if after and not before:
                 fx.append(("selected" if is_marked(st, r["hash"]) else "cross", r["hash"]))
             if r["no"] > p0[1]:
                 fx.append(("novote", r["hash"]))
-            if parts or before != after:
-                word = "" if before == after else ("  PASSED the threshold %d" if after else "  fell below the threshold %d") % thr
-                st.events.append((now, "%s%s  → absY %d%s" % (" ".join(parts) + "  " if parts else "", r["name"], r["abs"], word), r["hash"]))
-            if parts:
+            text = change_text(r, p0, was_thr, thr)
+            if text:
+                st.events.append((now, text, r["hash"]))
+            if (r["yes"], r["no"], r["ab"]) != tuple(p0[:3]):
                 st.pulse[r["hash"]] = now
         for hh in st.prev:
             if hh not in cur:
@@ -1615,11 +1644,13 @@ def scan_tempo(rpc, st, rows):
         st.nodes = (int(mc["regular"]["enabled"]), int(mc["evo"]["enabled"]))
     except (RuntimeError, subprocess.TimeoutExpired, KeyError, TypeError, ValueError):
         pass                                             # an older node: no turnout in the details
+    scan_ok = set()
     for r in rows:
         try:
             votes = rpc("gobject", "getcurrentvotes", r["hash"]) or {}
         except (RuntimeError, subprocess.TimeoutExpired):
             continue
+        scan_ok.add(r["hash"])
         y1 = n1 = y6 = n6 = 0
         last = 0
         signed_votes = []
@@ -1661,7 +1692,8 @@ def scan_tempo(rpc, st, rows):
     for height in sorted({h for r in rows for h, _ in r["past"]}, reverse=True):
         superblock_payouts(rpc, st, height)
     st.tempo_tot = (c1, ty1, tn1, c6, ty6, tn6)
-    st.recent = sorted(recent + list(st.returns), reverse=True)
+    st.scan_ok = scan_ok
+    st.recent = sorted(recent + list(st.returns) + lost_lines(st), reverse=True)
     # first-seen time drives the fade; votes already there at start are not "new"
     st.seen = {e[4]: st.seen.get(e[4], now if st.scanned else 0.0) for e in st.recent}
     st.scanned = True
@@ -1676,7 +1708,11 @@ def short_hash(text):
 
 
 def open_history(st, args):
-    """Read the history file: one JSON list per line, ["vote", ...], ["prop", ...] or ["cut", ...]; a damaged line is skipped."""
+    """Read the history file: one JSON list per line; a damaged line is skipped.
+
+    ["vote", hash, time signed, proposal, outcome, weight, voter], ["prop", hash, created, start, end, name], ["cut", height, time],
+    ["key", voter, voting address], ["lost", time seen, why, voter, [vote hashes]]. FILE.last holds what the screen showed last.
+    """
     if args.history == "off":
         return
     path = os.path.expanduser(args.history or HISTORY)
@@ -1693,9 +1729,152 @@ def open_history(st, args):
                         st.old_props[str(d[1])] = (int(d[2]), int(d[3]), int(d[4]))
                     elif d[0] == "cut":
                         st.cuts[int(d[1])] = int(d[2])
+                    elif d[0] == "key":
+                        st.voting[str(d[1])] = str(d[2])
+                    elif d[0] == "lost" and d[2] in LOST_WHY:
+                        for key in d[4]:
+                            st.lost.setdefault(str(key), (int(d[1]), d[2]))      # two of us may have seen it: the first time counts
                 except (ValueError, TypeError, IndexError, KeyError):
                     continue
-    st.hist_path = path
+    st.hist_path, st.old_lost = path, list(st.lost)
+    try:
+        with open(path + ".last", encoding="utf-8") as f:
+            d = json.load(f)
+        st.last_run = {"t": int(d["t"]), "thr": int(d["thr"]), "nodes": {str(k): (str(s), str(t)) for k, (s, t) in d["nodes"].items()},
+                       "props": {str(k): (int(y), int(n), int(a), int(b), clean(str(name))) for k, (y, n, a, b, name) in d["props"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        st.last_run = None
+
+
+def lost_lines(st):
+    """The votes that the node dropped, as lines for the latest votes: (time seen, hash, "LOST", weight, key, voter, outcome, why, time signed)."""
+    names = {short_hash(h): h for h in st.scan_ok}
+    full = {short_hash(k): k for k in st.mn_status or {}}
+    out = []
+    for key, (seen, why) in st.lost.items():
+        t, p, outcome, w, voter = st.old_votes.get(key, (0, "", "", 0, ""))
+        if p in names:
+            out.append((seen, names[p], "LOST", w, "lost " + key, full.get(voter, voter), outcome, why, t))
+    return out
+
+
+def lost_events(st, keys):
+    """Changes that tell which nodes lost their votes and why, one for each node, or one for all when they are many."""
+    names = {short_hash(h): h for h in st.scan_ok}
+    groups = {}
+    for key in keys:
+        seen, why = st.lost[key]
+        t, p, outcome, w, voter = st.old_votes.get(key, (0, "", "", 0, ""))
+        if p in names:
+            groups.setdefault((seen, why), {}).setdefault(voter, []).append((names[p], outcome, w))
+    out = []
+    for (seen, why), nodes in sorted(groups.items()):
+        each = [[v] for v in sorted(nodes)] if len(nodes) <= 5 else [sorted(nodes)]
+        for part in each:
+            votes = [v for voter in part for v in nodes[voter]]
+            txid, _, idx = part[0].partition("-")
+            who = "%s %s…-%s" % ("evonode" if votes[0][2] >= 4 else "masternode", txid[:8], idx) if len(part) == 1 else "%d nodes" % len(part)
+            count = lambda vs: ", ".join("%s %d" % (o, n) for o in ("yes", "no", "abstain") for n in [sum(1 for v in vs if v[1] == o)] if n)
+            mine = [v for v in votes if st.home and v[0].startswith(st.home)]
+            on = mine or (votes if len(votes) == 1 else [])
+            text = ""
+            if on:
+                text = "%s on %s" % (on[0][1] if len(on) == 1 else count(on), st.names.get(on[0][0], on[0][0][:8]))
+            if len(votes) > len(on):
+                text += "%s%d votes: %s" % ("; in all " if text else "", len(votes), count(votes))
+            out.append((seen, "VOTES LOST: %s %s  (%s)" % (who, LOST_WHY[why][len(part) > 1], text), mine[0][0] if mine else "", ("yellow", "b")))
+    return out
+
+
+def find_lost(rpc, st, now):
+    """Votes seen before that the node no longer has although their proposal is still listed. Returns lines for the history file.
+
+    A new vote replaces the old one, that is not a loss. Dash Core drops the votes of a node that leaves the list (its
+    collateral was spent) and those of a node whose voting key changes. A PoSe ban keeps them.
+    """
+    listed = {short_hash(h) for h in st.scan_ok}         # a proposal that ran out takes its votes along: no loss either
+    votes = [v for v in st.recent if v[2] not in NOT_VOTES]
+    there = {(short_hash(v[5]), short_hash(v[1])) for v in votes}
+    back = [k for k in (short_hash(v[4]) for v in votes) if st.lost.pop(k, None)]           # the node was still loading its votes
+    last = {}
+    for key, (t, p, _, _, voter) in st.old_votes.items():
+        if p in listed and (voter, p) not in there and (t, key) > last.get((voter, p), (0, "")):
+            last[voter, p] = (t, key)
+    new = {}
+    for (voter, _), (_, key) in last.items():
+        if key not in st.lost:
+            new.setdefault(voter, []).append(key)
+    lines = []
+    if new:
+        if not read_nodes(rpc, st, now):
+            return []                                    # the reason is not known: again after the next scan
+        home = {short_hash(k): v["votingaddress"] for k, v in st.node_info.items()}
+        for voter, keys in sorted(new.items()):
+            why = "left" if voter not in home else "key" if st.voting.get(voter, home[voter]) != home[voter] else "node"
+            lines.append(["lost", int(now), why, voter, sorted(keys)])
+            for key in keys:
+                st.lost[key] = (int(now), why)
+        st.events.extend(lost_events(st, [k for keys in new.values() for k in keys]))
+    else:
+        home = {short_hash(k): v["votingaddress"] for k, v in st.node_info.items()}
+    if new or back:
+        st.recent = sorted([v for v in st.recent if v[2] != "LOST"] + lost_lines(st), reverse=True)
+    for voter in sorted({v for v, _ in there}):
+        if home.get(voter) and st.voting.get(voter) != home[voter]:
+            st.voting[voter] = home[voter]
+            lines.append(["key", voter, home[voter]])
+    return lines
+
+
+def since_last_run(st, snap, off):
+    """At the start: put what changed since the screen was last open at the head of the changes."""
+    last, now, seen = st.last_run, snap["now"], list(st.events)
+    since = last["t"] if last else now - 86400
+    st.events.clear()
+    losses = lost_events(st, [k for k in st.old_lost if k in st.lost and st.lost[k][0] > since])
+    if not last:
+        st.events.extend(losses)
+    else:
+        thr, rows = snap["thr"], {r["hash"]: r for r in snap["rows"]}
+        if last["nodes"] and st.mn_status:
+            now_types, st.mn_type = st.mn_type, dict({k: t for k, (_, t) in last["nodes"].items()}, **st.mn_type)
+            node_events(st, {k: s for k, (s, _) in last["nodes"].items()}, now)
+            st.mn_type = now_types
+        if last["thr"] != thr:
+            st.events.append((now, "threshold %d → %d" % (last["thr"], thr), ""))
+        for h, was in last["props"].items():
+            if h not in rows:
+                st.events.append((now, "proposal gone: %s" % was[4], h))
+        # the list turns it around: the losses, first those of the --highlight proposal, then that one, the others from the top of the table
+        ours = lambda h: bool(st.home) and h.startswith(st.home)
+        for r in sorted(snap["rows"], key=lambda r: (ours(r["hash"]), r["abs"])):
+            was = last["props"].get(r["hash"])
+            text = change_text(r, was, last["thr"], thr) if was else "new proposal: %s (%s DASH)" % (r["name"], num(r["amount"], 2))
+            if text:
+                st.events.append((now, text, r["hash"]))
+        st.events.extend(sorted(losses + seen, key=lambda e: (ours(e[2]), e[0])))
+        some = bool(st.events)
+        cast = sum(1 for v in st.recent if v[2] not in NOT_VOTES and v[0] > since)
+        gone = [v[5] for v in st.recent if v[2] == "LOST" and v[0] > since]
+        text = "SINCE THE LAST RUN, %s, %s ago: " % (time.strftime("%m-%d %H:%M", time.gmtime(since + off * 3600)), ago(now - since))
+        lost = " of %d node%s" % (len(set(gone)), "s" if len(set(gone)) > 1 else "") if gone else ""
+        text += "%s vote%s cast, %s%s lost" % (num(cast), "" if cast == 1 else "s", num(len(gone)), lost) if some or cast else "nothing changed"
+        seen = [(now, text, "", ("cyan", "b"))]
+        st.since = since
+    st.events.extend(seen)
+
+
+def keep_last_run(st, snap):
+    """Remember what the screen shows, for since_last_run()."""
+    if not st.hist_path or st.mn_status is None:
+        return
+    d = {"t": int(snap["now"]), "thr": snap["thr"], "nodes": {k: (s, st.mn_type.get(k, "node")) for k, s in st.mn_status.items()},
+         "props": {r["hash"]: (r["yes"], r["no"], r["ab"], r["abs"], r["name"]) for r in snap["rows"]}}
+    os.makedirs(os.path.dirname(os.path.abspath(st.hist_path)), exist_ok=True)
+    temp = "%s.last.%d" % (st.hist_path, os.getpid())
+    with open(temp, "w", encoding="utf-8") as f:
+        json.dump(d, f, separators=(",", ":"))
+    os.replace(temp, st.hist_path + ".last")
 
 
 def keep_history(rpc, st, snap):
@@ -1711,12 +1890,13 @@ def keep_history(rpc, st, snap):
             st.old_props[key] = (r["created"], r["start"], r["end"])
             new.append(["prop", key, r["created"], r["start"], r["end"], r["name"]])
     n = 0
-    for t, hh, outcome, w, vk, voter in (v for v in st.recent if v[2] != "RETURN"):
+    for t, hh, outcome, w, vk, voter in (v for v in st.recent if v[2] not in NOT_VOTES):
         key = short_hash(vk)
         if key not in st.old_votes:
             v = st.old_votes[key] = (t, short_hash(hh), clean(outcome), w, short_hash(voter))
             new.append(["vote", key] + list(v))
             n += 1
+    new += find_lost(rpc, st, time.time())
     if st.hist_path and new:
         os.makedirs(os.path.dirname(os.path.abspath(st.hist_path)), exist_ok=True)
         text = "".join(json.dumps(x, separators=(",", ":")) + "\n" for x in new)
@@ -1755,7 +1935,7 @@ def voters(st, r, now):
         out[outcome] = sorted(((g[0], a, g[1], g[2]) for a, g in groups.items()), key=lambda g: (-g[0], g[1]))
     nodes = {}
     for v in st.recent:
-        if v[2] == "RETURN" or v[5] in here or st.mn_status is None or st.mn_status.get(clean(v[5])) != "ENABLED":
+        if v[2] in NOT_VOTES or v[5] in here or st.mn_status is None or st.mn_status.get(clean(v[5])) != "ENABLED":
             continue
         n = nodes.setdefault(v[5], [v[3], 0, 0, 0])
         n[1] = max(n[1], v[0])
@@ -2020,7 +2200,7 @@ def sheet_cols(st):
     return {"blocks": BLOCK_COLS, "superblocks": SUPER_COLS}.get(sheet(st), VOTE_COLS)
 
 
-FILTER_WORDS = {"yes": (2, "yes"), "no": (2, "no"), "abstain": (2, "abstain"), "return": (2, "RETURN"),
+FILTER_WORDS = {"yes": (2, "yes"), "no": (2, "no"), "abstain": (2, "abstain"), "return": (2, "RETURN"), "lost": (2, "LOST"),
                 "x4": (3, 4), "evo": (3, 4), "evonode": (3, 4), "x1": (3, 1), "mn": (3, 1), "masternode": (3, 1)}
 
 
@@ -2695,6 +2875,12 @@ def details(st, snap, r, args, paint, W, room, base):
         text = "yes from %d voting addresses, the largest %d of %d (%d%%)" % (len(who["yes"]), top, r["yes"], round(100.0 * top / max(1, r["yes"])))
         silent = "weight %s voted elsewhere lately, but not here" % num(sum(g[0] for g in who["silent"]))
         pace.append(fitting(W, "  " + text + " · " + silent, "  " + text))
+    again = {short_hash(v[3]) for v in votes or ()}
+    gone = [v for v in st.recent if v[2] == "LOST" and v[1] == r["hash"] and short_hash(v[5]) not in again]
+    if gone:
+        sums = " · ".join("%s %d" % (o, n) for o in ("yes", "no", "abstain") for n in [sum(v[3] for v in gone if v[6] == o)] if n)
+        why = ", ".join("%d %s" % (n, LOST_WHY[k][n > 1]) for k in LOST_WHY for n in [sum(1 for v in gone if v[7] == k)] if n)
+        pace.append(paint(fitting(W, "  lost and not cast again: %s (nodes: %s; last seen %s)" % (sums, why, stamp(gone[0][0])), "  lost and not cast again: " + sums), "yellow"))
     facts = ["  " + " · ".join(facts)] + pace if facts else []
 
     # fit: drop the least important parts first, then let the chart and the vote list grow
@@ -3111,7 +3297,7 @@ def page(st, snap, args, paint, err, W, H):
     room = max(ev_min, H - len(out) - 2)
     evs = list(st.events)[::-1]
     if evs or st.focus == "changes":
-        n = min(max(1, len(evs)), max(2, room // 2 - 1))
+        n = min(max(1, len(evs)), max(2, room // 2 - 1, min(4, room - 4) if st.since else 0))
         out.extend(list_box(st, snap, args, paint, W, "changes", n, len(out)))
         room -= n + 1
     out.extend(list_box(st, snap, args, paint, W, "votes", max(1, room - 1), len(out)))
@@ -3142,7 +3328,7 @@ def list_line(st, snap, args, paint, name, item, full, W):
             txt = paint(txt, *hl_name)
         elif len(item) > 3:
             txt = paint(txt, *item[3])
-        return "  %s  %s" % (stamp(ts) if full else hm(ts, off), txt)
+        return "  %s  %s" % (stamp(ts) if full else stamp(ts)[:11] if ts < st.start - 60 else hm(ts, off), txt)
     t, hh, outc, w, vk, voter = item[:6]
     day = lambda x: int((x + off * 3600) // 86400)      # under the table: a vote of another day shows its date
     when = stamp(t) if full or (t < now and day(t) != day(now)) else hm(t, off) if t > now else "today " + hm(t, off)
@@ -3155,6 +3341,9 @@ def list_line(st, snap, args, paint, name, item, full, W):
         vl = "%s %-*s  %-7s %-2s %s  %s" % ("●" if age < FRESH_S else "↺", 18 if full else 12, when,
                                               outc, "x%d" % w, kind, what)
         return " " + paint(vl, *(("b", "green") if age < RECENT_S else ("green",)))
+    if outc == "LOST":          # a vote that the node dropped, at the time this script saw that
+        vl = "✕ %-*s  %-7s %-2s %s  %s" % (18 if full else 12, when, outc, "x%d" % w, kind, st.names.get(hh, hh[:8]))
+        return " " + paint(vl + "  was %s, node %s" % (item[6], LOST_WHY[item[7]][0]), *(("b", "yellow") if now - t < RECENT_S else ("yellow",)))
     oc = paint("%-7s" % outc, *(("green",) if outc == "yes" else (("red",) if outc == "no" else ("dim",))))
     nm = st.names.get(hh, hh[:8])
     nm = paint(nm, *hl_name) if (st.highlight and hh.startswith(st.highlight)) else nm
@@ -3283,11 +3472,12 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
     st.boxes[name] = (base, base + 1 + heads, n, len(items))
     on = full or st.focus == name
     if name == "changes":
-        about = ("newest first, since %s" % hm(st.start, args.utc_offset), "since %s" % hm(st.start, args.utc_offset))
+        start = time.strftime("%m-%d %H:%M", time.gmtime(st.since + args.utc_offset * 3600)) if st.since else hm(st.start, args.utc_offset)
+        about = ("newest first, since %s" % start, "since %s" % start)
     elif name in ("blocks", "superblocks"):
         about = ("time in the block; " + (st.block_note or "read from the node"),) * 2
     elif full:
-        about = ("every current vote and the nodes back from a PoSe ban; time signed in the vote", "time signed in the vote")
+        about = ("every current vote, RETURN = back from a PoSe ban, LOST = no longer counted; time signed in the vote", "time signed in the vote")
     else:
         about = ("time signed in the vote, +Nm = ahead of this clock; refreshes with the %d s scan" % args.tempo_every,
                  "time signed in the vote")
@@ -3297,7 +3487,7 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
     if full:
         where = ("%d–%d of %d" % (first + 1, first + len(shown), len(items)) if shown else "none") + (" · " + where if where else "")
     one = not full and name == "votes" and st.vone and st.highlight
-    head = ["LATEST VOTES on " + st.names.get(next((r["hash"] for r in snap["rows"] if r["hash"].startswith(st.highlight)), ""), "?")] * 2 if one else LIST_TEXT[name]
+    head = ["LATEST VOTES on " + st.names.get(next((r["hash"] for r in snap["rows"] if r["hash"].startswith(st.highlight)), ""), "?")] * 2 if one else (("CHANGES SINCE THE LAST RUN", "CHANGES") if name == "changes" and st.since else LIST_TEXT[name])
     title = lambda long: (paint(("▶ " if on and not full else "") + head[0 if long else 1], *(("b", "cyan") if on else ("b",)))
                                 + paint(" (%s)" % about[0 if long else 1], "dim" if on else "b") + ("  " + paint(where, "cyan") if where else ""))
     # a list that has the keys keeps its title short, the others say more (the stream shows it)
@@ -3397,7 +3587,7 @@ def vote_details(st, snap, args, paint, W, room):
     """The selected line of the latest votes list in full, in place of the table: exactly `room` lines.
 
     A vote: when it was signed and seen, the proposal it is on, the node that cast it and all of that node's current
-    votes. A RETURN line: the node and its votes.
+    votes. A RETURN line: the node and its votes. A LOST line: the vote and why it no longer counts.
     """
     now, off = snap["now"], args.utc_offset
     zone = "UTC%+g" % off if off else "UTC"
@@ -3411,26 +3601,33 @@ def vote_details(st, snap, args, paint, W, room):
         return [paint("  no vote selected", "dim")] + [""] * (room - 1)
     st.vitem = item
     t, hh, outc, w, vk, voter = item[:6]
-    ret = outc == "RETURN"
+    ret, lost = outc == "RETURN", outc == "LOST"
     kind = "evonode" if w >= 4 else "masternode"
-    colour = lambda o: ("green",) if o in ("yes", "RETURN") else (("red",) if o == "no" else ("dim",))
+    colour = lambda o: ("green",) if o in ("yes", "RETURN") else ("red",) if o == "no" else ("yellow",) if o == "LOST" else ("dim",)
     key = lambda k, v: paint("  %-12s" % k, "dim") + v
 
     where = ("%d of %d" % (pos + 1, len(votes))) if pos is not None else "no longer current"
-    what = "back from a PoSe ban" if ret else "on " + st.names.get(hh, hh[:8])
-    title = "▶ %s  " % where + paint("%s x%d %s" % (outc.upper() if not ret else outc, w, kind), "b", *colour(outc)) + "  " + paint(what, "b")
+    what = "back from a PoSe ban" if ret else ("was %s " % item[6] if lost else "") + "on " + st.names.get(hh, hh[:8])
+    title = "▶ %s  " % where + paint("%s x%d %s" % (outc.upper(), w, kind), "b", *colour(outc)) + "  " + paint(what, "b")
     body = [title]
     if pos is None:
-        body.append(paint("  this vote is no longer in the node's list: the node voted again or left the list", "yellow"))
+        body.append(paint("  this vote is no longer in the node's list: the node voted again, left the list or changed its voting key", "yellow"))
 
     body += ["", paint("RETURN" if ret else "VOTE", "b")]
     if ret:
         body.append(key("seen", "%s, %s ago (the node's status went back to ENABLED)" % (when(t), ago(now - t))))
     else:
+        if lost:
+            body.append(key("lost", "%s, %s ago (when this was seen)" % (when(t), ago(now - t))))
+            body.append(key("why", paint({"left": "the node left the list: its collateral was spent, so Dash Core dropped its votes",
+                                          "key": "the node changed its voting key, so Dash Core dropped the votes signed with the old one",
+                                          "node": "not known: the node is on the list and its voting key is the same"}[item[7]], "yellow")))
+            t, outc, vk = item[8], item[6], vk[5:] + "…"
         ahead = int(t - now) // 60
         body.append(key("signed", "%s, %s" % (when(t), "%d min ahead of this clock" % ahead if ahead >= 1 else ago(now - t) + " ago")))
         seen = st.seen.get(vk, 0.0)
-        body.append(key("seen here", when(seen) if seen else "already there when the votes were first scanned"))
+        if not lost:
+            body.append(key("seen here", when(seen) if seen else "already there when the votes were first scanned"))
         body.append(key("outcome", paint(outc, *colour(outc)) + ", weight %d (%s vote), signal funding" % (w, kind)))
         body.append(key("vote hash", vk))
         r = next((x for x in snap["rows"] if x["hash"] == hh), None)
@@ -3573,7 +3770,7 @@ def main():
     st.keys = tty and sys.stdin.isatty()
     st.bare = args.hide_keys
     wake, keyed, resized, cue = (threading.Event() for _ in range(4))
-    cues, votes_due, added = set(), [False], [0]
+    cues, votes_due, added, told = set(), [False], [0], []
     try:
         open_history(st, args)
     except OSError as e:
@@ -3600,6 +3797,14 @@ def main():
             return None, "RPC error: " + one_line(e)[:200]
         except Exception as e:      # an answer that this script doesn't understand: keep the screen alive
             return None, "can't read the node's answer: %s %s" % (type(e).__name__, one_line(e)[:160])
+        if tty and snap["now"] <= st.tempo_at:           # the votes were scanned too
+            try:
+                if not told:
+                    told.append(True)
+                    since_last_run(st, snap, args.utc_offset)
+                keep_last_run(st, snap)
+            except OSError as e:
+                return snap, "can't write the history file: " + one_line(e)
         if args.csv:
             try:
                 write_csv(args.csv, snap)

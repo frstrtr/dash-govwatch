@@ -184,8 +184,8 @@ python3 govwatch.py --record      # scan once, add the new votes to ~/.local/sha
 ```
 
 Run it from a timer, for example every 15 minutes in a crontab. When the file exists, the view reads
-it and adds to it too. `--history FILE` takes another file, `--history off` none. It holds only public
-votes; without it the forecast uses the last cutoff alone.
+it and adds to it too. The timer also notes the votes that get lost while no view is open. `--history FILE` takes another file, `--history off` none. It holds only public
+votes, voting addresses and losses; without it the forecast uses the last cutoff alone.
 
 ### Changes and latest votes
 
@@ -202,9 +202,17 @@ enabled count after the change. The enabled count sets the funding threshold, so
 change usually comes with one of these lines. Dash Core keeps counting the votes of a banned
 node; the votes of a node that left the list are dropped.
 
+- `VOTES LOST`: votes that no longer count although nobody voted again, with the node, the reason and
+  the outcomes. Dash Core drops the votes of a node that `left the list` (its collateral was spent) and
+  those of a node that `changed its voting key`. So a No count can fall without a new vote.
+
+With a [history file](#forecast-and-vote-history) the list starts with what changed since the screen was
+last open: `SINCE THE LAST RUN`, then the votes, thresholds, proposals and nodes that differ, and the lost
+votes at the time they were noticed. The view keeps what it shows in `votes.jsonl.last` for that.
+
 `LATEST VOTES` lists every current vote, newest first, and between them a `RETURN` line for each
 node back from a PoSe ban (at the time govwatch saw it, with its weight and how many proposals it
-has votes on). Every line names the voter, the start of its collateral outpoint. Both lists scroll (`Tab`, the wheel) and open on the whole screen (`c`, `v`, or a
+has votes on), and a `LOST` line for each vote that no longer counts, with its outcome and the reason. Every line names the voter, the start of its collateral outpoint. Both lists scroll (`Tab`, the wheel) and open on the whole screen (`c`, `v`, or a
 click on the title), where the votes can be sorted and filtered. `Space` limits the votes under the table to the
 selected proposal; `v` then opens the whole screen with a filter for it. A scrolled list holds its place while new lines come in; `Home` goes back to the newest.
 
@@ -218,7 +226,7 @@ voter, on this proposal or of this day. It adds up over the columns, and `=` aga
 
 `/` filters while you type. A vote must match every word:
 
-- `yes`, `no`, `abstain`, `return`: the vote (`no` never matches a part of a name)
+- `yes`, `no`, `abstain`, `return`, `lost`: the vote (`no` never matches a part of a name)
 - `evonode` (`evo`, `x4`), `masternode` (`mn`, `x1`): the node type
 - anything else: a part of the date (`12-24`), the voter or the proposal (its name or hash)
 - `voter:0bbf` looks into one column only, `vote=no` for its whole value, `time>12-20` and `<` compare; with a chosen column `/`
@@ -286,7 +294,8 @@ one line; `Enter` opens it in full, `↑` / `↓` go to the next vote without le
   voting address, from `masternode list json` (read again every 10 minutes)
 - all current votes of that node, newest first, with the opened one marked
 
-A `RETURN` line opens the same page for the node that came back from a PoSe ban.
+A `RETURN` line opens the same page for the node that came back from a PoSe ban, a `LOST` line for the
+vote that was dropped, with the reason. The proposal details sum up the lost votes that were not cast again.
 
 ## Real-time updates (ZMQ)
 
