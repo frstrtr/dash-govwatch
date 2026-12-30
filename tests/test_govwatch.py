@@ -534,9 +534,43 @@ class Blocks(Case):
         self.assertEqual([b[1] for b in items], list(range(20500, 20488, -1)))
         self.assertEqual([b[5]["txs"] for b in items[:5]], [1, 4, 3, 2, 1])        # the coinbase and height % 4 payments
         self.assertEqual({b[5]["gap"] for b in items}, {150})
+        for i, b in enumerate(items):                                               # the next one of the same pool further down
+            before = next((x for x in items[i + 1:] if x[2] == b[2]), None)
+            if before:
+                self.assertEqual(b[5]["again"], (b[0] - before[0], b[1] - before[1]))
+        self.assertEqual(sum(1 for b in items if b[5]["again"]), 8)                 # not c2pool, and not the first one of ViaBTC, AntPool and the untagged
         self.assertEqual([b[2] for b in items[2:4]], ["AntPool", "c2pool"])         # 20498 % 4 = 2; 20497 has its own text
         v.feed(b"/txs>2\r")
         self.assertEqual(len(v.votes()), 6)
+
+    def test_gap_to_the_block_before_of_the_same_pool(self):
+        v = self.view()
+        pools = {10: "A", 11: "B", 12: "A", 13: "A", 15: "B", 16: "B", 17: "A"}      # 14 is not read yet
+        v.st.blocks = {h: (h * 1000, h, p, "", "%x" % h, dict(gap=0, again=None)) for h, p in pools.items()}
+        g.block_items(v.st, "blocks", list(range(17, 9, -1)))
+        self.assertEqual([(b[1], b[5]["gap"], b[5]["again"]) for b in v.st.sheet_items["blocks"]],
+                         [(17, 1000, None), (16, 1000, (1000, 1)), (13, 1000, (1000, 1)), (12, 1000, (2000, 2)), (11, 1000, None)])
+        self.assertEqual([g.gap_text(s) for s in (0, 105, 3599, 3600, 7530, 97200, -12)], ["0m00s", "1m45s", "59m59s", "1h00m", "2h05m", "27h00m", "-0m12s"])
+
+    def test_pool_gap_in_filter_sort_and_details(self):
+        v = self.view().feed(b"b")
+        self.fill(v, "blocks")
+        every = v.votes()
+        v.feed(b"/pool-gap>5\r")
+        self.assertEqual([b[1] for b in v.votes()], [b[1] for b in every if b[5]["again"] and b[5]["again"][0] >= 360])
+        self.assertTrue(v.votes())
+        v.feed(b"/\x15pool-gap<9999\r")
+        self.assertEqual(len(v.votes()), 8)                      # those without one are neither above nor below
+        for pool, line, text in ((b"c2pool", " gap median 2.5 min", "c2pool, no earlier block of it in the list"),
+                                 (b"antpool", "3 blocks · pool-gap median 10.0 min", "AntPool, its block before: 20,494, 10m00s and 4 blocks earlier")):
+            v.feed(b"/\x15pool:" + pool + b"\r")
+            self.assertTrue(any(line in x for x in v.screen()), pool)
+            v.feed(b"\r")
+            self.assertTrue(any(text in x for x in v.screen()), pool)
+            v.feed(b"\r")
+        v.feed(b"/\x15\r")
+        v.st.vsort = ("pool-gap", False)
+        self.assertEqual([bool(b[5]["again"]) for b in v.votes()], [True] * 8 + [False] * 4)
 
     def test_a_replaced_block_is_read_again(self):
         v = self.view().feed(b"b")
@@ -555,7 +589,7 @@ class Blocks(Case):
 
     def test_titles_stand_over_their_columns(self):
         v = self.view()
-        for key, name, row, ends, starts in ((b"b", "blocks", " 20499 ", {"gap": "2m30s", "txs": " 4 ", "size": " 0.9 "}, {"height": "20499", "pool": "Xexamp", "lock": "yes", "miner": "untagged, pays"}),
+        for key, name, row, ends, starts in ((b"b", "blocks", " 20499 ", {"gap": "2m30s", "pool-gap": "10m00s", "txs": " 4 ", "size": " 0.9 "}, {"height": "20499", "pool": "Xexamp", "lock": "yes", "miner": "untagged, pays"}),
                                              (b"B", "superblocks", " 20000 ", {"paid": "25.00", "budget": "100.00", "used": "25.0%", "unused": "75.00"},
                                               {"height": "20000", "pool": "Example", "miner": "/Example Pool/"})):
             v.feed(key)
@@ -566,7 +600,7 @@ class Blocks(Case):
             for title, text in ends.items():
                 self.assertEqual(head.index(title) + len(title), line.index(text) + len(text.rstrip()), (title, head, line))
             for title, text in starts.items():
-                self.assertEqual(head.index(title), line.index(text), (title, head, line))
+                self.assertEqual(head.rindex(title), line.index(text), (title, head, line))
             v.feed(key)
 
     def test_payments_that_can_not_be_told_from_the_rewards(self):

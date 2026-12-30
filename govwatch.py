@@ -478,7 +478,7 @@ def pool_of(tag):
 
 
 def read_block(rpc, height):
-    """A block for the list: (time, height, pool, "", hash, the rest); the gap to the block before comes in block_items()."""
+    """A block for the list: (time, height, pool, "", hash, the rest); the gaps come in block_items()."""
     bh = rpc("getblockhash", height)
     b = rpc("getblock", bh, 1)
     tx = rpc("getrawtransaction", b["tx"][0], 1, bh)
@@ -491,7 +491,7 @@ def read_block(rpc, height):
     if not tag:
         tag = "untagged, pays %s" % next((a for a, v in outs if a and v > 0), "nobody")
     return (int(b["time"]), height, pool_of(tag), "", clean(b["hash"]),
-            dict(miner=tag, txs=int(b["nTx"]), size=int(b["size"]), fees=int(fees["totalfee"]) / 1e8, subsidy=int(fees["subsidy"]) / 1e8, gap=0,
+            dict(miner=tag, txs=int(b["nTx"]), size=int(b["size"]), fees=int(fees["totalfee"]) / 1e8, subsidy=int(fees["subsidy"]) / 1e8, gap=0, again=None,
                  lock="yes" if b.get("chainlock") else "no", prev=clean(b.get("previousblockhash", "")), difficulty=float(b["difficulty"]), outs=outs))
 
 
@@ -571,14 +571,30 @@ def read_sheet(rpc, st, name, tip, depth, cycle, told, wanted=lambda: True):
 
 
 def block_items(st, name, want):
-    """Put the lines of a block list together; a block needs the one before it for the gap."""
-    store, out = st.blocks if name == "blocks" else st.sblocks, []
-    for h in want:
+    """Put the lines of a block list together; a block needs the one before it for the gap.
+
+    `again` is (seconds, blocks) since the block before of the same pool, None when the list has none.
+    """
+    store, out, last = st.blocks if name == "blocks" else st.sblocks, [], {}
+    for h in reversed(want):
         b = store.get(h)
-        if b is None or (name == "blocks" and h - 1 not in store):
+        if name != "blocks":
+            out += [b] if b else []
             continue
-        out.append(b[:5] + (dict(b[5], gap=b[0] - store[h - 1][0]),) if name == "blocks" else b)
-    st.sheet_items[name] = out
+        if b is None:
+            last = {}                                    # a hole: a block of any pool may be in there
+            continue
+        if h - 1 in store:
+            t, at = last.get(b[2], (0, 0))
+            out.append(b[:5] + (dict(b[5], gap=b[0] - store[h - 1][0], again=(b[0] - t, h - at) if at else None),))
+        last[b[2]] = b[0], h
+    st.sheet_items[name] = out[::-1]
+
+
+def gap_text(sec):
+    """1m45s, from an hour on 2h05m."""
+    a, b, units = (abs(sec) // 60, abs(sec) % 60, "ms") if abs(sec) < 3600 else (abs(sec) // 3600, abs(sec) % 3600 // 60, "hm")
+    return "%s%d%s%02d%s" % ("-" if sec < 0 else "", a, units[0], b, units[1])
 
 
 def superblock_payouts(rpc, st, height):
@@ -2170,9 +2186,10 @@ VOTE_COLS = (("time", 3, lambda st, v: v[0], True),
              ("proposal", 64, lambda st, v: (not v[1], st.names.get(v[1], v[1]).lower(), v[1]), False))
 # the same for the blocks and the superblocks; their lines are dicts of what col_values() shows
 BLOCK_COLS = (("height", 3, lambda st, b: b[1], True), ("time", 13, lambda st, b: b[0], True), ("gap", 34, lambda st, b: b[5]["gap"], True),
-              ("pool", 40, lambda st, b: b[2].lower(), False), ("txs", 58, lambda st, b: b[5]["txs"], True),
-              ("size", 67, lambda st, b: b[5]["size"], True), ("fees", 78, lambda st, b: b[5]["fees"], True),
-              ("lock", 85, lambda st, b: b[5]["lock"], False), ("miner", 93, lambda st, b: b[5]["miner"].lower(), False))
+              ("pool-gap", 39, lambda st, b: b[5]["again"][0] if b[5]["again"] else -1e9, True),
+              ("pool", 50, lambda st, b: b[2].lower(), False), ("txs", 68, lambda st, b: b[5]["txs"], True),
+              ("size", 77, lambda st, b: b[5]["size"], True), ("fees", 88, lambda st, b: b[5]["fees"], True),
+              ("lock", 95, lambda st, b: b[5]["lock"], False), ("miner", 103, lambda st, b: b[5]["miner"].lower(), False))
 SUPER_COLS = (("height", 3, lambda st, b: b[1], True), ("time", 13, lambda st, b: b[0], True), ("count", 32, lambda st, b: b[5]["count"], True),
               ("paid", 45, lambda st, b: b[5]["paid"], True), ("budget", 55, lambda st, b: b[5]["budget"], True),
               ("used", 66, lambda st, b: b[5]["used"], True), ("unused", 76, lambda st, b: b[5]["unused"], True),
@@ -2260,7 +2277,9 @@ def col_values(st, v, col):
         if col in ("pool", "miner"):
             text = (v[2] if col == "pool" else d["miner"]).lower()
             return [text.replace(" ", "_"), text]
-        return [{"height": lambda: "%d" % v[1], "gap": lambda: "%d" % (d["gap"] // 60), "txs": lambda: "%d" % d["txs"],
+        return [{"height": lambda: "%d" % v[1], "gap": lambda: "%d" % (d["gap"] // 60),
+                 "pool-gap": lambda: "%d" % (d["again"][0] // 60) if d["again"] else "nan",          # neither above nor below a number
+                 "txs": lambda: "%d" % d["txs"],
                  "size": lambda: "%.1f" % (d["size"] / 1000.0), "fees": lambda: "%.5f" % d["fees"], "lock": lambda: d["lock"],
                  "count": lambda: "%d" % d["count"], "used": lambda: "%.0f" % d["used"]}.get(col, lambda: "%.2f" % d[col])()]
     if col == "time":
@@ -3410,10 +3429,9 @@ def block_line(st, b, name, off, paint, ours):
     t = time.gmtime(b[0] + off * 3600)
     pool = b[2][:14].ljust(14)
     if name == "blocks":
-        gap = "%s%dm%02ds" % ("-" if d["gap"] < 0 else "", abs(d["gap"]) // 60, abs(d["gap"]) % 60)
-        gap = gap.rjust(7)
-        return "   %-8d  %s  %s   %s  %5d   %7.1f kB  %.5f  %s   %s" % (
-            b[1], time.strftime("%m-%d %H:%M:%S ", t), paint(gap, "yellow") if d["gap"] >= 600 else gap, pool, d["txs"], d["size"] / 1000.0, d["fees"],
+        gap = gap_text(d["gap"]).rjust(7)
+        return "   %-8d  %s  %s  %8s   %s  %5d   %7.1f kB  %.5f  %s   %s" % (
+            b[1], time.strftime("%m-%d %H:%M:%S ", t), paint(gap, "yellow") if d["gap"] >= 600 else gap, gap_text(d["again"][0]) if d["again"] else "-", pool, d["txs"], d["size"] / 1000.0, d["fees"],
             paint("no   ", "yellow") if d["lock"] == "no" else "yes  ", d["miner"])
     used = "%5.1f%%" % d["used"]
     return "   %-8d  %s   %5s   %9s   %9s   %s   %9s   %s  %s" % (
@@ -3429,8 +3447,11 @@ def block_sums(name, items, room):
     for b in items:
         pools[b[2]] = pools.get(b[2], 0) + 1
     if name == "blocks":
-        gaps = sorted(b[5]["gap"] for b in items)
-        out = "%s blocks · gap median %.1f min, longest %.0f min" % (num(len(items)), gaps[len(gaps) // 2] / 60.0, gaps[-1] / 60.0)
+        gaps, what = sorted(b[5]["gap"] for b in items), "gap"
+        own = sorted(b[5]["again"][0] for b in items if b[5]["again"])
+        if len(pools) == 1 and own:                      # filtered by a pool: how often that one finds a block
+            gaps, what = own, "pool-gap"
+        out = "%s blocks · %s median %.1f min, longest %.0f min" % (num(len(items)), what, gaps[len(gaps) // 2] / 60.0, gaps[-1] / 60.0)
         out += " · fees %.4f DASH" % sum(b[5]["fees"] for b in items)
     else:
         paid, budget = sum(b[5]["paid"] for b in items), sum(b[5]["budget"] for b in items)
@@ -3456,7 +3477,9 @@ def block_details(st, snap, args, paint, W, room):
            row("hash", b[4]), row("previous", d["prev"]),
            row("time", time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(b[0] + off * 3600)) + (" UTC%+g" % off if off else " UTC") + ", %s ago" % ago(max(0, snap["now"] - b[0]))
                + ("" if big else ", %d s after the block before" % d["gap"])),
-           row("pool", b[2]), row("coinbase", d["miner"]),
+           row("pool", b[2] + ("" if big else ", its block before: %s, %s and %d block%s earlier" % (
+               num(b[1] - d["again"][1]), gap_text(d["again"][0]), d["again"][1], "" if d["again"][1] == 1 else "s") if d.get("again") else ", no earlier block of it in the list")),
+           row("coinbase", d["miner"]),
            row("content", "%s transactions, %s bytes, fees %.8f DASH" % (num(d["txs"]), num(d["size"]), d["fees"])),
            row("difficulty", num(d["difficulty"])), row("ChainLock", d["lock"])]
     outs = sorted(d["outs"], key=lambda o: -o[1])
@@ -3539,7 +3562,7 @@ def list_box(st, snap, args, paint, W, name, n, base, full=False):
             text = paint("  FILTER ", "b", "cyan") + paint(st.vfilter, "b", "yellow") + (paint("▏", "b") if st.typing else "")
             count = "  " + paint("%s of %s %s" % (num(len(items)), num(len(source)), name), "cyan")
             tips = (["words: a part of a pool, miner, date, height or hash; or a column: %s" % x for x in
-                     (("gap>10  txs>50  size>20  pool:viabtc  time<12-27",) if name == "blocks" else ("used<90  count>15  paid>7000  time>2025",))]
+                     (("gap>10  pool-gap>60  txs>50  size>20  pool:viabtc  time<12-27",) if name == "blocks" else ("used<90  count>15  paid>7000  time>2025",))]
                     + [""]) if st.typing and name != "votes" else ["words: yes no abstain return evonode masternode, or part of a date, voter or proposal",
                     "yes no evonode masternode, or part of a voter or proposal", ""] if st.typing else [""]
             out = [fitting(W, *[text + count + ("  " + t if t else "") for t in tips], text)]
